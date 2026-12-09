@@ -61,6 +61,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 from tests.server.test_host_registry import FakeWebSocket
 
@@ -103,7 +104,9 @@ def setup(db_uri: str, tmp_path: Path):
         scheduled_task_store=tasks,
         host_store=hosts,
         project_store=SqlAlchemyProjectStore(db_uri),
-        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-factory,-automations_v2"}),
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "-factory,-automations_v2,saved_message_delivery"}
+        ),
     )
     app.state.retention_test_stores = {
         "agent_store": agents,
@@ -113,7 +116,9 @@ def setup(db_uri: str, tmp_path: Path):
         "agent_cache": cache,
         "host_store": hosts,
         "project_store": SqlAlchemyProjectStore(db_uri),
-        "feature_flags": resolve_feature_flags({"OMNIGENT_FEATURES": "-factory,-automations_v2"}),
+        "feature_flags": resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "-factory,-automations_v2,saved_message_delivery"}
+        ),
     }
     yield app, conversations, tasks, agent_id
     app.state.factory.close()
@@ -287,6 +292,7 @@ async def test_archiving_only_stops_a_runner_when_a_person_requests_it(
     "scenario",
     [
         "keep",
+        "flag_off",
         "pinned",
         "family_pinned",
         "recent",
@@ -314,7 +320,9 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
     task = tasks.create(uuid.uuid4().hex, "hourly", "Work", "FREQ=HOURLY", None, agent_id, "UTC")
     project_id = None
     if scenario == "factory":
-        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,saved_message_delivery"}
+        )
         project_id = uuid.uuid4().hex
         SqlAlchemyProjectStore(db_uri).create(project_id, "Factory runs", None)
         app.state.factory.settings.update(
@@ -417,6 +425,19 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
         assert steps[1] <= steps[0] * 3, steps
     clock.value = now
     retention = session_retention.for_app(app, conversations)
+    if scenario == "flag_off":
+        # Counting every statement catches work that leaks before the live flag check.
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "-saved_message_delivery"}
+        )
+        with recorded_statements(db_uri) as statements:
+            result = await retention.sweep(now=now)
+            del app.state.feature_flags
+            missing_flags_result = await retention.sweep(now=now)
+        assert statements == []
+        assert not result.archived and not missing_flags_result.archived
+        assert all(not conversations.get_conversation(session_id).archived for session_id in ids)
+        return
     interleaved = False
     continuation_saved = False
 
@@ -919,6 +940,7 @@ async def test_retention_replicas_reach_staggered_candidates(setup, monkeypatch)
     for registry, after in zip(registries, (run_ids[0], run_ids[2]), strict=True):
         replica = SimpleNamespace(
             state=SimpleNamespace(
+                feature_flags=app.state.feature_flags,
                 session_archive=app.state.session_archive,
                 scheduled_task_store=tasks,
                 host_registry=registry,

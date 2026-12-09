@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.stores.conversation_store import SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY
 
@@ -73,12 +74,14 @@ class SessionRetention:
         scheduled_tasks: ScheduledTaskStore,
         *,
         archive: Callable[[ScheduledTask, Conversation], Awaitable[bool]],
+        enabled: Callable[[], bool],
         identity: Callable[[ScheduledTask], Any] | None = None,
         keep_project: Callable[[str], bool] | None = None,
     ) -> None:
         self._conversations = conversations
         self._scheduled_tasks = scheduled_tasks
         self._archive = archive
+        self._enabled = enabled
         self._identity = identity
         self._keep_project = keep_project
         self._after_task: tuple[int, str] | None = None
@@ -87,6 +90,8 @@ class SessionRetention:
     async def sweep(self, *, now: float) -> SweepResult:
         """Process one task page, continuing older run pages on later visits."""
         result = SweepResult()
+        if not self._enabled():
+            return result
         targets = await asyncio.to_thread(
             self._scheduled_tasks.list_retention_targets, after=self._after_task, limit=TASK_PAGE
         )
@@ -242,6 +247,9 @@ def for_app(
         conversations,
         app.state.scheduled_task_store,
         archive=archive,
+        enabled=lambda: getattr(app.state, "feature_flags", FeatureFlags()).enabled(
+            Feature.SAVED_MESSAGE_DELIVERY
+        ),
         identity=identity,
         keep_project=factory.session_events_open if factory is not None else None,
     )
