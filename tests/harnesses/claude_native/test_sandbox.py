@@ -9,7 +9,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,12 @@ from omnigent.inner.terminal import TerminalInstance
 @pytest.mark.skipif(sys.platform != "linux", reason="native containment is Linux-only")
 @pytest.mark.parametrize(
     "scenario",
-    ["fresh", "user-sandbox", "resume", "managed-settings.json", "managed-settings.d/policy.json"],
+    ["fresh", "user-sandbox", "resume", "managed-settings.json", "managed-settings.d/policy.json"]
+    + [
+        f"write-{kind}-{target}"
+        for kind in ("root", "file")
+        for target in ("venv", "runtime", "site", "package", "claude", "codex")
+    ],
 )
 def test_private_native_preparation_sanitizes_every_settings_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -97,6 +104,48 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
             "https://model.test", "x-api-key", lambda: "parent-only-key"
         ),
     )
+    if scenario.startswith("write-"):
+        # Write binds must never make the policy interpreter, modules or CLI mutable.
+        _, kind, target = scenario.split("-")
+        binaries = {name: tmp_path / "install" / name / "bin" for name in ("claude", "codex")}
+        for name, directory in binaries.items():
+            directory.mkdir(parents=True)
+            executable = directory / name
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o700)
+        monkeypatch.setenv(
+            "PATH", os.pathsep.join(map(str, binaries.values())) + os.pathsep + os.environ["PATH"]
+        )
+        protected = {
+            "venv": Path(sys.prefix),
+            "runtime": Path(sys.base_prefix),
+            "site": Path(sysconfig.get_path("purelib")),
+            "package": Path(__file__).resolve().parents[3] / "omnigent",
+            "claude": binaries["claude"] / "claude",
+            "codex": binaries["codex"] / "codex",
+        }[target]
+        instance.sandbox_policy = replace(
+            instance.sandbox_policy,
+            write_roots=[protected] if kind == "root" else [],
+            write_files=[protected] if kind == "file" else [],
+        )
+        try:
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(relay_socket))
+                with pytest.raises(ValueError, match=r"trusted code.*write grant"):
+                    prepare_native_claude_sandbox(instance, bridge)
+            assert baseline.read_text() == json.dumps(payload)
+            assert instance.relay_socket_dir is None
+        finally:
+            for directory in (
+                instance.relay_socket_dir,
+                instance.parent_config_dir,
+                readonly_bridge_dir(bridge),
+                bridge,
+            ):
+                if directory is not None:
+                    shutil.rmtree(directory, ignore_errors=True)
+        return
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(relay_socket))
         if resume or managed_file is not None:

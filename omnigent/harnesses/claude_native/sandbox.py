@@ -76,6 +76,15 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
         for argument in instance.args
     ):
         raise ValueError("Sandboxed Claude requires a fresh native session")
+    from omnigent.native.trusted_code import reject_native_trusted_code_writes
+
+    wrapper = env_wrapper_launch(instance.command, instance.args, {**os.environ, **instance.env})
+    if wrapper is not None:
+        if wrapper.environment.variables or wrapper.chdir is not None:
+            raise ValueError(
+                "Sandboxed Claude does not support environment-setting launch wrappers"
+            )
+    reject_native_trusted_code_writes(policy, wrapper.command if wrapper else instance.command)
     _validate_claude_managed_config(
         list(
             dict.fromkeys(
@@ -95,12 +104,7 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
     socket_path = relay.get("socket")
     if not isinstance(socket_path, str) or not Path(socket_path).is_socket():
         raise ValueError("Claude native requires its authenticated private relay socket")
-    wrapper = env_wrapper_launch(instance.command, instance.args, {**os.environ, **instance.env})
     if wrapper is not None:
-        if wrapper.environment.variables or wrapper.chdir is not None:
-            raise ValueError(
-                "Sandboxed Claude does not support environment-setting launch wrappers"
-            )
         instance.command = wrapper.command
         instance.args = list(wrapper.args)
     instance.env.pop("OMNIGENT_BRIDGE_BIND_HOST", None)
