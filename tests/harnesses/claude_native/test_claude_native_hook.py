@@ -27,6 +27,7 @@ from omnigent.harnesses.claude_native.bridge import (
     approval_wait_is_fresh,
     approval_wait_marker_path,
     build_hook_settings,
+    isolate_permission_hook_config,
     prepare_bridge_dir,
     read_active_session_id,
     read_transcript_path,
@@ -256,12 +257,14 @@ def test_session_start_hook_maps_workspace_hosted_server_to_ui_mount(
     }
 
 
+@pytest.mark.parametrize("isolated", [False, True], ids=["shared-config", "parent-config"])
 @pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 def test_clear_session_start_hook_rotates_before_printing_conversation_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     as_role: bool,
+    isolated: bool,
 ) -> None:
     """
     ``/clear`` SessionStart prints the URL for the replacement Omnigent session.
@@ -401,6 +404,10 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers={"Authorization": "Bearer xyz"},
     )
+    if isolated:
+        isolate_permission_hook_config(bridge_dir)
+        assert update_permission_hook_auth_headers(bridge_dir, {"Authorization": "Bearer xyz"})
+        assert not (bridge_dir / "permission_hook.json").exists()
     payload = {
         "hook_event_name": "SessionStart",
         "source": "clear",
@@ -525,10 +532,12 @@ def test_clear_session_start_hook_stops_when_the_unfiled_retry_fails(
     assert "Omnigent rotation failed" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("isolated", [False, True], ids=["shared-config", "parent-config"])
 def test_fork_session_start_hook_forks_before_printing_conversation_url(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    isolated: bool,
 ) -> None:
     """
     Claude ``/fork`` SessionStart prints the URL for the forked Omnigent session.
@@ -661,6 +670,15 @@ def test_fork_session_start_hook_forks_before_printing_conversation_url(
             "session_id": "claude_old",
         },
     )
+    if isolated:
+        parent_config = isolate_permission_hook_config(bridge_dir)
+        build_hook_settings(
+            bridge_dir,
+            ap_server_url="http://127.0.0.1:8787",
+            ap_auth_headers={"Authorization": "Bearer xyz"},
+        )
+        assert parent_config.exists()
+        assert not (bridge_dir / "permission_hook.json").exists()
     transcript_path = tmp_path / "fork.jsonl"
     transcript_path.write_text(
         json.dumps(

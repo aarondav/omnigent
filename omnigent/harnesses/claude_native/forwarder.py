@@ -39,6 +39,7 @@ from omnigent.harnesses.claude_native.bridge import (
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
+    bridge_metadata_file,
     compute_transcript_cumulative_cost,
     inject_interrupt,
     read_active_session_id,
@@ -1914,7 +1915,8 @@ def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:
     :returns: A :class:`SubagentForwardState`, possibly empty.
     """
     try:
-        raw = json.loads((bridge_dir / _SUBAGENT_STATE_FILE).read_text(encoding="utf-8"))
+        with bridge_metadata_file(bridge_dir, _SUBAGENT_STATE_FILE) as path:
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return SubagentForwardState(subagents={})
     if not isinstance(raw, dict):
@@ -1995,7 +1997,8 @@ def _write_subagent_forward_state(bridge_dir: Path, state: SubagentForwardState)
         },
         "updated_at": time.time(),
     }
-    _write_json_atomic(bridge_dir / _SUBAGENT_STATE_FILE, payload)
+    with bridge_metadata_file(bridge_dir, _SUBAGENT_STATE_FILE) as path:
+        _write_json_atomic(path, payload)
 
 
 async def _write_subagent_forward_state_async(
@@ -4553,8 +4556,8 @@ def reset_transcript_forward_state(bridge_dir: Path, *, reset_hooks: bool = True
     if reset_hooks:
         filenames.append(_HOOK_STATE_FILE)
     for filename in filenames:
-        with contextlib.suppress(FileNotFoundError):
-            (bridge_dir / filename).unlink()
+        with bridge_metadata_file(bridge_dir, filename) as path:
+            path.unlink(missing_ok=True)
 
 
 async def _ensure_hook_state(
@@ -7970,7 +7973,8 @@ def _read_hook_state(bridge_dir: Path) -> HookForwardState | None:
     :returns: Cursor state, or ``None`` if no usable state exists.
     """
     try:
-        raw = json.loads((bridge_dir / _HOOK_STATE_FILE).read_text(encoding="utf-8"))
+        with bridge_metadata_file(bridge_dir, _HOOK_STATE_FILE) as path:
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
     if not isinstance(raw, dict):
@@ -8016,7 +8020,8 @@ def _write_hook_state(bridge_dir: Path, state: HookForwardState) -> None:
         payload["cursor_fingerprint"] = state.cursor_fingerprint
     if state.posted_compaction_status_key is not None:
         payload["posted_compaction_status_key"] = state.posted_compaction_status_key
-    _write_json_atomic(bridge_dir / _HOOK_STATE_FILE, payload)
+    with bridge_metadata_file(bridge_dir, _HOOK_STATE_FILE) as path:
+        _write_json_atomic(path, payload)
 
 
 async def _write_hook_state_async(
@@ -8057,7 +8062,8 @@ def _read_compaction_state(bridge_dir: Path) -> CompactionForwardState:
         file exists (missing, corrupt, or malformed).
     """
     try:
-        raw = json.loads((bridge_dir / _COMPACTION_STATE_FILE).read_text(encoding="utf-8"))
+        with bridge_metadata_file(bridge_dir, _COMPACTION_STATE_FILE) as path:
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return CompactionForwardState()
     if not isinstance(raw, dict):
@@ -8128,7 +8134,8 @@ def _write_compaction_state(bridge_dir: Path, state: CompactionForwardState) -> 
         if state.pending.seen_at is not None:
             pending_payload["seen_at"] = state.pending.seen_at
         payload["pending"] = pending_payload
-    _write_json_atomic(bridge_dir / _COMPACTION_STATE_FILE, payload)
+    with bridge_metadata_file(bridge_dir, _COMPACTION_STATE_FILE) as path:
+        _write_json_atomic(path, payload)
 
 
 async def _note_precompact(
@@ -8647,7 +8654,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
     :returns: Cursor state, or ``None`` if no usable state exists.
     """
     try:
-        raw = json.loads((bridge_dir / _FORWARDER_STATE_FILE).read_text(encoding="utf-8"))
+        with bridge_metadata_file(bridge_dir, _FORWARDER_STATE_FILE) as path:
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
     if not isinstance(raw, dict):
@@ -8728,7 +8736,8 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         payload["api_error_context"] = normalize_failure_context(state.api_error_context)
         if state.api_error_response_id is not None:
             payload["api_error_response_id"] = state.api_error_response_id
-    _write_json_atomic(bridge_dir / _FORWARDER_STATE_FILE, payload)
+    with bridge_metadata_file(bridge_dir, _FORWARDER_STATE_FILE) as path:
+        _write_json_atomic(path, payload)
 
 
 async def _write_forward_state_async(
@@ -8756,7 +8765,8 @@ def _read_delta_forward_state(bridge_dir: Path) -> DeltaForwardState:
         frontend's own provisional buffer absorb any re-sent chunks.
     """
     try:
-        raw = json.loads((bridge_dir / _DELTA_STATE_FILE).read_text(encoding="utf-8"))
+        with bridge_metadata_file(bridge_dir, _DELTA_STATE_FILE) as path:
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return DeltaForwardState()
     if not isinstance(raw, dict):
@@ -8776,10 +8786,8 @@ def _write_delta_forward_state(bridge_dir: Path, state: DeltaForwardState) -> No
     :returns: None.
     """
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _write_json_atomic(
-        bridge_dir / _DELTA_STATE_FILE,
-        {"byte_offset": state.byte_offset, "updated_at": time.time()},
-    )
+    with bridge_metadata_file(bridge_dir, _DELTA_STATE_FILE) as path:
+        _write_json_atomic(path, {"byte_offset": state.byte_offset, "updated_at": time.time()})
 
 
 async def _write_delta_forward_state_async(

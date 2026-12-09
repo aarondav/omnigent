@@ -54,7 +54,8 @@ def relay_curl(path: str, *, max_time: int, options: str) -> str:
     The here-doc ends the command, so the caller's script continues on a new line.
     """
     return (
-        f"curl -q {options} --noproxy '*' --connect-timeout 2 --max-time {max_time} "
+        f'curl -q {options} ${{OMNIGENT_RELAY_SOCKET:+--unix-socket "$OMNIGENT_RELAY_SOCKET"}} '
+        f"--noproxy '*' --connect-timeout 2 --max-time {max_time} "
         "-H 'Expect:' -H @/dev/fd/3 -H 'Content-Type: application/json' --data-binary @- "
         f'"$OMNIGENT_RELAY_URL{path}" 3<<EOF\n'
         "Authorization: Bearer $OMNIGENT_RELAY_TOKEN\n"
@@ -85,8 +86,14 @@ def main(argv: list[str]) -> int:
             method="POST",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=1) as response:
-            response.read()
+        if relay.get("socket"):
+            from omnigent.native.relay_transport import open_relay_request
+
+            with open_relay_request(relay, request, timeout=1) as response:
+                response.read()
+        else:
+            with opener.open(request, timeout=1) as response:
+                response.read()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"omnigent tool observer: {type(exc).__name__}", file=sys.stderr)
     return 0

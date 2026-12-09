@@ -17977,6 +17977,115 @@ def _no_ambient_bridge_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("_no_ambient_bridge_network")
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires Unix sockets")
+async def test_private_tool_relay_requires_authentication(tmp_path: Path) -> None:
+    """A private Unix socket must not replace the relay's bearer authentication."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=_relay_tools(),
+        tool_executor=_noop_relay_executor,
+        loop=asyncio.get_running_loop(),
+        sandboxed=True,
+    )
+    info = json.loads((bridge_dir / "tool_relay.json").read_text())
+    socket_path = Path(info["socket"])
+    try:
+        assert socket_path.parent.stat().st_mode & 0o777 == 0o700
+        assert socket_path.stat().st_mode & 0o777 == 0o600
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=str(socket_path)),
+            base_url=info["url"],
+        ) as client:
+            response = await client.post("/tool", json={"name": "unknown", "arguments": {}})
+            assert response.status_code == 401
+            response = await client.post(
+                "/tool",
+                json={"name": "unknown", "arguments": {}},
+                headers={"Authorization": "Bearer wrong-token"},
+            )
+            assert response.status_code == 401
+        result = await asyncio.to_thread(
+            claude_native_bridge._call_relay_tool, bridge_dir, "unknown", {}
+        )
+        assert result["isError"] is True
+        assert "unknown tool" in result["content"][0]["text"]
+    finally:
+        relay.close()
+    assert not socket_path.parent.exists()
+
+
+@pytest.mark.usefixtures("_no_ambient_bridge_network")
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="requires Unix sockets")
+async def test_private_permission_relay_keeps_server_auth_parent_side_after_clear(
+    tmp_path: Path,
+) -> None:
+    """Permission requests must follow the active session without exporting server credentials."""
+    bridge_dir = prepare_bridge_dir("permission-relay", workspace=tmp_path)
+    requests: list[httpx.Request] = []
+    verdict = {
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "allow"},
+        }
+    }
+
+    def control_endpoint(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=verdict)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(control_endpoint),
+        base_url="https://control.test",
+        headers={"Authorization": "Bearer parent-only-control-token"},
+    ) as parent_client:
+        relay = start_tool_relay(
+            bridge_dir=bridge_dir,
+            tools=[],
+            tool_executor=_noop_relay_executor,
+            loop=asyncio.get_running_loop(),
+            sandboxed=True,
+            policy_client=parent_client,
+            session_id="permission-relay",
+        )
+        try:
+            claude_native_bridge.isolate_permission_hook_config(bridge_dir)
+            claude_native_bridge.write_active_session_id(bridge_dir, "after-clear")
+            child_config = json.loads((bridge_dir / "bridge.json").read_text())
+            child_config["active_session_id"] = "unrelated-session"
+            child_config["conversation_id"] = "unrelated-session"
+            (bridge_dir / "bridge.json").write_text(json.dumps(child_config))
+            info = json.loads((bridge_dir / "tool_relay.json").read_text())
+            assert "parent-only-control-token" not in json.dumps(info)
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=info["socket"]),
+                base_url=info["url"],
+            ) as child_client:
+                refused = await child_client.post("/hook/claude/permission-request", json={})
+                assert refused.status_code == 401
+                assert not requests
+                response = await child_client.post(
+                    "/hook/claude/permission-request",
+                    json={"tool_name": "Bash"},
+                    headers={"Authorization": "Bearer " + info["token"]},
+                )
+                assert response.json() == verdict
+                policy_response = await child_client.post(
+                    "/policies/evaluate",
+                    json={"event": {}},
+                    headers={"Authorization": "Bearer " + info["token"]},
+                )
+                assert policy_response.status_code == 200
+            assert len(requests) == 2
+            assert requests[0].url.path == "/v1/sessions/after-clear/hooks/permission-request"
+            assert requests[1].url.path == "/v1/sessions/after-clear/policies/evaluate"
+            assert requests[0].headers["Authorization"] == "Bearer parent-only-control-token"
+        finally:
+            relay.close()
+
+
+@pytest.mark.usefixtures("_no_ambient_bridge_network")
 async def test_tool_relay_defaults_to_loopback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

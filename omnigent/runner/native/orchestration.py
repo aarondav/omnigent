@@ -9852,6 +9852,14 @@ async def _auto_create_claude_terminal(
     )
 
     _pre_wipe_claude_sid = _read_csid_pre_wipe(_bridge_dir_for_bridge_id(bridge_id))
+    if _pre_wipe_claude_sid is not None:
+        requested = _agent_os_env_from_spec(agent_spec)
+        if (
+            requested is not None
+            and requested.sandbox is not None
+            and requested.sandbox.type != "none"
+        ):
+            raise ValueError("Sandboxed Claude requires a fresh native session")
     # The agent's declared os_env.sandbox, already overridden by any
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
@@ -9916,6 +9924,17 @@ async def _auto_create_claude_terminal(
     session_external_id = launch_metadata.external_session_id
     fork_source_external_id = launch_metadata.fork_source_external_id
     fork_carry_history = launch_metadata.fork_carry_history
+    if (
+        agent_os_env is not None
+        and agent_os_env.sandbox is not None
+        and agent_os_env.sandbox.type != "none"
+        and (
+            session_external_id is not None
+            or fork_source_external_id is not None
+            or fork_carry_history
+        )
+    ):
+        raise ValueError("Sandboxed Claude requires a fresh native session")
 
     # The server GET may miss the external_session_id binding when the
     # reconnect request arrives without a workspace-scoped context (the
@@ -10694,6 +10713,8 @@ async def _auto_create_claude_terminal(
     )
 
     async def prepare_settings(instance: TerminalInstance) -> None:
+        from omnigent.harnesses.claude_native.sandbox import prepare_native_claude_sandbox
+
         await prepare_claude_caller_settings(
             instance,
             bridge_dir=bridge_dir,
@@ -10701,6 +10722,7 @@ async def _auto_create_claude_terminal(
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             selected_command=launch_command,
         )
+        await asyncio.to_thread(prepare_native_claude_sandbox, instance, bridge_dir)
 
     timings.mark("prepare_terminal")
     try:
@@ -11093,6 +11115,9 @@ async def _delete_native_bridge_dirs(
         pi_bridge_dir(session_id),
         qwen_bridge_dir(session_id),
     }
+    for bridge_id in (labels.get(BRIDGE_ID_LABEL_KEY) or session_id, session_id):
+        bridge_dir = claude_bridge_dir(bridge_id)
+        targets.add(bridge_dir.with_name(f"{bridge_dir.name}-parent"))
     # A cache can survive a missing bridge directory, including after a reboot.
     targets.update(attachment_cache_dir(target) for target in tuple(targets))
     for target in targets:
@@ -11583,6 +11608,18 @@ async def _launch_native_terminal(
                 await registry.cleanup_conversation(ctx.session_id)
             has_terminal = False
         if has_terminal:
+            if harness_name == "claude-native":
+                if build_context is not None:
+                    ctx = await build_context(ctx)
+                elif resolve_agent_spec is not None:
+                    ctx = dataclasses.replace(ctx, agent_spec=await resolve_agent_spec())
+                requested = _agent_os_env_from_spec(ctx.agent_spec)
+                if (
+                    requested is not None
+                    and requested.sandbox is not None
+                    and requested.sandbox.type != "none"
+                ):
+                    raise ValueError("Sandboxed Claude requires a fresh native session")
             return True
         if decision.skip or not decision.needs_terminal:
             return False
@@ -11712,6 +11749,17 @@ async def _ensure_native_terminal(
     async with lock:
         existing = await ctx.resource_registry.get_terminal_resource(ctx.session_id, terminal_id)
         if existing is not None:
+            if terminal_name == "claude":
+                if build_context is not None:
+                    ctx = await build_context(ctx)
+                    build_context = None
+                requested = _agent_os_env_from_spec(ctx.agent_spec)
+                if (
+                    requested is not None
+                    and requested.sandbox is not None
+                    and requested.sandbox.type != "none"
+                ):
+                    raise ValueError("Sandboxed Claude requires a fresh native session")
             if is_owned is None or is_owned(ctx.resource_registry, existing):
                 _logger.info(
                     "%s terminal ensure returning existing resource: session=%s terminal_id=%s",

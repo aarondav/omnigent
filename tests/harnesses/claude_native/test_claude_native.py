@@ -1843,11 +1843,7 @@ def test_explicit_claude_os_env_is_refused_before_launch(
 ) -> None:
     """Explicit isolation must never silently become an unsandboxed native launch."""
     os_env = OSEnvSpec(
-        sandbox=(
-            OSEnvSandboxSpec(type=sandbox_type, egress_rules=["GET example.com/**"])
-            if sandbox_type is not None
-            else None
-        )
+        sandbox=(OSEnvSandboxSpec(type=sandbox_type) if sandbox_type is not None else None)
     )
     with pytest.raises(
         click.ClickException, match="refusing to launch without the requested isolation"
@@ -1864,6 +1860,19 @@ def test_explicit_claude_os_env_is_refused_before_launch(
                 os_env=os_env,
             )
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native containment is Linux-only")
+def test_materialized_claude_sandbox_is_inherited_by_shells(tmp_path: Path) -> None:
+    """The native wrapper and its tools must share the explicit isolation policy."""
+    os_env = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(type="linux_bwrap", egress_rules=["GET example.com/**"])
+    )
+    path = claude_native._materialize_claude_agent_spec(tmp_path, os_env=os_env)
+    spec = load_omnigent_yaml(path)
+    assert spec.os_env.sandbox.type == "linux_bwrap"
+    assert spec.os_env.sandbox.egress_rules == ["GET example.com/**"]
+    assert all(terminal.os_env == "inherit" for terminal in spec.terminals.values())
 
 
 def test_remote_run_preflights_local_claude_binary(

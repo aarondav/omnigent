@@ -1023,6 +1023,41 @@ def _main_permission_request(argv: list[str]) -> int:
         print("omnigent claude permission hook: expected JSON object", file=sys.stderr)
         return 0
     bridge_dir = Path(args.bridge_dir)
+    if os.environ.get("OMNIGENT_NATIVE_CLAUDE_SANDBOX") == "1":
+        from urllib.request import Request
+
+        from omnigent.native.relay_transport import open_relay_request
+
+        relay = json.loads((bridge_dir / "tool_relay.json").read_text())
+        if not relay.get("socket"):
+            raise RuntimeError("Sandboxed Claude requires its private relay socket")
+        req = Request(
+            relay["url"] + "/hook/claude/permission-request",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Authorization": "Bearer " + relay["token"],
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with open_relay_request(relay, req, timeout=_PERMISSION_TIMEOUT_S) as response:
+                output = response.read().decode()
+        except OSError:
+            output = ""
+        if not output and payload.get("tool_name") == "AskUserQuestion":
+            output = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {
+                            "behavior": "deny",
+                            "message": _ASK_USER_QUESTION_UNAVAILABLE_MESSAGE,
+                        },
+                    },
+                }
+            )
+        sys.stdout.write(output)
+        return 0
     session_id = read_active_session_id(bridge_dir)
     if not session_id:
         print("omnigent claude permission hook: active session missing", file=sys.stderr)

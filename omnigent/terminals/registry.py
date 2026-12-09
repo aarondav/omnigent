@@ -312,6 +312,22 @@ class TerminalRegistry:
         with self._lock:
             existing = self._by_conversation.get(conversation_id, {}).get(key)
         if existing is not None and existing.running:
+            requested = build_terminal_os_env_spec(
+                spec,
+                parent_os_env_spec=parent_os_env,
+                cwd_override=cwd_override,
+                sandbox_override=sandbox_override,
+            )
+            if (
+                requested.sandbox is not None
+                and requested.sandbox.type != "none"
+                and (
+                    existing.sandbox_policy is None
+                    or not existing.sandbox_policy.active
+                    or existing.sandbox_policy.backend_type != requested.sandbox.type
+                )
+            ):
+                raise RuntimeError("Cannot reuse an unsandboxed or differently sandboxed terminal")
             if await existing.is_alive():
                 return existing
             await self.close(conversation_id, terminal_name, session_key, expected=existing)

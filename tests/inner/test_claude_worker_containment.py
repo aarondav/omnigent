@@ -866,7 +866,8 @@ def cli_model_server(
         def log_message(self, format, *args):
             pass
 
-    port = getattr(request, "param", 0)
+    native_transport = getattr(request, "param", None) == "native"
+    port = 0 if native_transport else getattr(request, "param", 0)
     params = request.node.callspec.params
     host = "api.anthropic.com" if params.get("auth_kind") == "oauth" else "model.test"
     if port:
@@ -883,6 +884,26 @@ def cli_model_server(
         .wrap_socket(server.socket, server_side=True)
     )
     _start_test_server(server, request)
+    if native_transport:
+        import asyncio
+
+        original_lookup = socket.getaddrinfo
+        original_connect = asyncio.open_connection
+
+        def lookup(host, port, *args, **kwargs):
+            return original_lookup(
+                "127.0.0.1" if host == "model.test" else host, port, *args, **kwargs
+            )
+
+        async def connect(host, port, **kwargs):
+            if host == "127.0.0.1" and port == 443:
+                port = server.server_port
+            return await original_connect(host, port, **kwargs)
+
+        monkeypatch.setattr(socket, "getaddrinfo", lookup)
+        monkeypatch.setattr(asyncio, "open_connection", connect)
+        yield requests, replies
+        return
     # All authorized model traffic ends on this listener; nothing goes off-machine.
     from omnigent.inner.claude_model_access import _ClaudeRelay
 
@@ -1360,6 +1381,172 @@ async def test_session_terminal_runs_real_cli_with_automatic_model_access(
         )
     finally:
         await registry.close("cli-e2e", "shell", "main")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native containment is Linux-only")
+@pytest.mark.parametrize("cli_model_server", ["native"], indirect=True)
+async def test_native_terminal_runs_real_cli_with_private_bridge_and_model_broker(
+    real_claude_cli: str,
+    real_worker_spec: OSEnvSpec,
+    cli_model_server,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    execution_probe,
+) -> None:
+    """Real bwrap, MCP stdio and TLS boundaries must keep model and hook secrets outside."""
+    import asyncio
+
+    from omnigent.harnesses.claude_native.bridge import (
+        augment_claude_args,
+        build_mcp_config,
+        prepare_bridge_dir,
+        start_tool_relay,
+    )
+    from omnigent.harnesses.claude_native.caller_settings import prepare_claude_caller_settings
+    from omnigent.inner.datamodel import TerminalEnvSpec
+    from omnigent.runtime.workflow import claude_terminal_model_access
+    from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
+    from omnigent.terminals.registry import TerminalRegistry
+    from tests._helpers.providers import isolate_provider_resolution
+
+    if shutil.which("tmux") is None:
+        pytest.skip("requires tmux")
+    requests, _ = cli_model_server
+    workspace = Path(real_worker_spec.cwd)
+    parent_home = tmp_path / "parent-home"
+    parent_home.mkdir()
+    monkeypatch.setenv("HOME", str(parent_home))
+    isolate_provider_resolution(monkeypatch, parent_home / ".omnigent")
+    real_worker_spec.sandbox.egress_rules = ["GET example.com/**"]
+    real_worker_spec.sandbox.egress_allow_private_destinations = True
+    cli_path, read_roots = _nested_cli_path_and_read_roots(real_claude_cli)
+    real_worker_spec.sandbox.read_paths = read_roots
+    spec = AgentSpec(
+        spec_version=1,
+        os_env=real_worker_spec,
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "claude-native"},
+            auth=ApiKeyAuth(api_key="parent-only-cli-secret", base_url="https://model.test"),
+        ),
+    )
+    bridge_dir = prepare_bridge_dir(f"native-cli-probe-{uuid.uuid4().hex}", workspace=workspace)
+    mcp_entry = build_mcp_config(bridge_dir)["mcpServers"]["omnigent"]
+
+    async def fixture_tool(name, arguments):
+        return "PRIVATE_MCP_OK"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "fixture_echo", "parameters": {"type": "object"}}],
+        tool_executor=fixture_tool,
+        loop=asyncio.get_running_loop(),
+        sandboxed=True,
+    )
+    probe = workspace / "native-bridge-probe.py"
+    probe.write_text(
+        "import json, os, pathlib, subprocess, sys\n"
+        "from urllib.request import urlopen\n"
+        "from urllib.error import HTTPError\n"
+        f"bridge = pathlib.Path({str(bridge_dir)!r})\n"
+        "assert 'parent-only-cli-secret' not in json.dumps(dict(os.environ))\n"
+        "assert not (bridge / 'permission_hook.json').exists()\n"
+        "assert not bridge.with_name(bridge.name+'-parent').exists()\n"
+        "try:\n"
+        "    urlopen('http://blocked.test/forbidden', timeout=5)\n"
+        "except HTTPError as error:\n"
+        "    assert error.code == 403\n"
+        "else:\n"
+        "    raise AssertionError('unlisted domain was allowed')\n"
+        "for path in bridge.glob('*settings.json'):\n"
+        "    settings = json.loads(path.read_text())\n"
+        "    assert 'apiKeyHelper' not in settings and 'env' not in settings\n"
+        f"entry = {mcp_entry!r}\n"
+        "command = [entry['command'], *entry['args']]\n"
+        "env = {**os.environ, **entry['env'],\n"
+        "    'OMNIGENT_HARNESS_TMP_PARENT': os.environ['OMNIGENT_MCP_RELAY_SOCKET_DIR']}\n"
+        "process = subprocess.Popen(command, stdin=subprocess.PIPE,\n"
+        "    stdout=subprocess.PIPE, text=True, env=env)\n"
+        "def exchange(identifier, method, params):\n"
+        "    message = {'jsonrpc':'2.0','id':identifier,'method':method,'params':params}\n"
+        "    process.stdin.write(json.dumps(message)+'\\n'); process.stdin.flush()\n"
+        "    return json.loads(process.stdout.readline())\n"
+        "try:\n"
+        "    init = {'protocolVersion':'2024-11-05','capabilities':{},\n"
+        "        'clientInfo':{'name':'fixture','version':'1'}}\n"
+        "    assert 'result' in exchange(1, 'initialize', init)\n"
+        "    tools = exchange(2, 'tools/list', {})['result']['tools']\n"
+        "    assert tools[0]['name'] == 'fixture_echo'\n"
+        "    call = {'name':'fixture_echo','arguments':{}}\n"
+        "    assert 'PRIVATE_MCP_OK' in json.dumps(exchange(3, 'tools/call', call))\n"
+        "finally:\n"
+        "    process.terminate(); process.wait(timeout=5)\n"
+        "print('PRIVATE_MCP_OK')\n"
+    )
+    registry = TerminalRegistry()
+
+    async def prepare(instance):
+        from omnigent.harnesses.claude_native.sandbox import prepare_native_claude_sandbox
+
+        await prepare_claude_caller_settings(
+            instance, bridge_dir=bridge_dir, args_start=0, selected_command=str(cli_path)
+        )
+        prepare_native_claude_sandbox(instance, bridge_dir)
+        command = shlex.join([instance.command, *instance.args, "--", "Say the marker."])
+        instance.command = "/bin/bash"
+        instance.args = [
+            "--noprofile",
+            "--norc",
+            "-c",
+            f"OMNIGENT_PROBE_CONTROL_SOCKET={shlex.quote(str(instance.socket_path))} "
+            f"{execution_probe[0]} > terminal-probe-stdout; "
+            f"{shlex.join([sys.executable, str(probe)])} > bridge-result 2> bridge-stderr && "
+            f"{command} > cli-result.json 2> cli-stderr; printf '%s' $? > cli-exit; "
+            "exec /bin/bash --noprofile --norc",
+        ]
+
+    try:
+        terminal = await registry.launch(
+            "native-cli-e2e",
+            "claude",
+            "main",
+            TerminalEnvSpec(
+                command=str(cli_path),
+                args=augment_claude_args(
+                    tuple(_cli_args("Say the terminal marker.", bare=False, settings={})[:-2]),
+                    bridge_dir=bridge_dir,
+                    api_key_helper="printf %s parent-only-cli-secret",
+                    ap_server_url="https://control.example.test",
+                    ap_auth_headers={"Authorization": "Bearer parent-only-hook-secret"},
+                ),
+            ),
+            parent_os_env=real_worker_spec,
+            model_access_factory=lambda: claude_terminal_model_access(spec),
+            prepare_terminal=prepare,
+        )
+        try:
+            async with asyncio.timeout(45):
+                while not (workspace / "cli-exit").exists():
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            pytest.fail(str(await terminal.read(scrollback=100)))
+        assert (workspace / "cli-exit").read_text() == "0", {
+            path.name: path.read_text() for path in workspace.glob("*-stderr")
+        }
+        assert json.loads((workspace / "cli-result.json").read_text())["result"] == "CLI_E2E_OK"
+        assert "PRIVATE_MCP_OK" in (workspace / "bridge-result").read_text()
+        _assert_execution_probe(execution_probe, control_socket=True)
+        assert requests
+        assert all(
+            request["headers"].get("authorization") == "Bearer parent-only-cli-secret"
+            for request in requests
+        )
+        assert terminal._target_environment_path is not None
+        assert "parent-only-hook-secret" not in terminal._target_environment_path.read_text()
+    finally:
+        await registry.close("native-cli-e2e", "claude", "main")
+        relay.close()
+        shutil.rmtree(bridge_dir)
 
 
 @pytest.mark.parametrize("cli_model_server", [443], indirect=True)

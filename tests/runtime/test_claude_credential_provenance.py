@@ -143,6 +143,31 @@ def test_resolved_api_key_refs_reach_cli_and_terminal_policy(
             shutil.rmtree(instance._egress_tmpdir, ignore_errors=True)
 
 
+@pytest.mark.parametrize("origin", ["spec", "compat", "global"])
+def test_native_model_access_keeps_provider_credentials_parent_side(
+    tmp_path: Path, isolated_auth: Path, origin: str
+) -> None:
+    """Native provider helpers must retain the original secret's env provenance."""
+    spec = _load_auth_spec(tmp_path, isolated_auth, origin, "$CUSTOM_CLAUDE_CREDENTIAL")
+    spec = replace(
+        spec,
+        executor=replace(spec.executor, config={"harness": "claude-native"}),
+        os_env=OSEnvSpec(
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", egress_rules=["GET example.com/**"])
+        ),
+    )
+    access = workflow.claude_terminal_model_access(spec)
+    assert access is not None
+    assert access.credential() == "parent-only-custom-key"
+    environment = dict(os.environ)
+    access.worker_environment(environment, tmp_path / "isolated-home")
+    assert "CUSTOM_CLAUDE_CREDENTIAL" not in environment
+    assert "OMNIGENT_CUSTOM_CLAUDE_CREDENTIAL" not in environment
+    assert environment["ANTHROPIC_AUTH_TOKEN"] == access.placeholder
+    assert "parent-only-custom-key" not in json.dumps(environment)
+    assert environment["UNRELATED_ENV"] == "keep-me"
+
+
 def test_auth_provenance_keeps_dataclass_and_json_compatibility() -> None:
     auth = ApiKeyAuth("parent-only-key", "https://model.test", "api_key")
     stamped = replace(auth, source_env_names=("CUSTOM_TOKEN", "OMNIGENT_CUSTOM_TOKEN"))

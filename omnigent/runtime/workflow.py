@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import shlex
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1494,10 +1495,21 @@ def _build_claude_sdk_spawn_env(
     # Explicitly clear inherited presets for agents that have not opted in.
     preset = spec.executor.config.get("system_prompt_preset")
     env["HARNESS_CLAUDE_SDK_SYSTEM_PROMPT_PRESET"] = str(preset) if preset is not None else ""
-    from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
+    env["HARNESS_CLAUDE_SDK_CREDENTIAL_ENV_NAMES"] = json.dumps(
+        sorted(_claude_credential_env_names(spec))
+    )
+    return env
 
-    # Retain env-ref provenance after provider resolution turns keys into helpers.
-    # Local providers can still supply named auth under a managed config overlay.
+
+def _claude_credential_env_names(spec: AgentSpec) -> frozenset[str]:
+    """Retain credential provenance when a provider turns keys into helpers."""
+    from omnigent.onboarding.detected import effective_config_with_detected
+    from omnigent.onboarding.provider_config import (
+        _load_config,
+        load_config,
+        provider_credential_env_vars,
+    )
+
     source_env_names = frozenset(
         spec.executor.auth.source_env_names if isinstance(spec.executor.auth, ApiKeyAuth) else ()
     )
@@ -1508,8 +1520,7 @@ def _build_claude_sdk_spawn_env(
             raw_key = raw_auth.get("api_key")
             if isinstance(raw_key, str):
                 source_env_names |= frozenset(_api_key_source_env_names(raw_key))
-    env["HARNESS_CLAUDE_SDK_CREDENTIAL_ENV_NAMES"] = json.dumps(sorted(source_env_names))
-    return env
+    return source_env_names
 
 
 def claude_terminal_model_access(
@@ -1528,6 +1539,54 @@ def claude_terminal_model_access(
     )
 
     harness = effective_harness or spec.executor.harness_kind
+    if harness == "claude-native":
+        if (
+            spec.os_env is None
+            or spec.os_env.sandbox is None
+            or spec.os_env.sandbox.type == "none"
+        ):
+            return None
+        from omnigent.harnesses.claude_native.main import (
+            native_claude_auth_env_unset,
+            resolve_native_claude_config,
+        )
+
+        if sys.platform != "linux" or spec.os_env.sandbox.type != "linux_bwrap":
+            raise ValueError("Claude native sandboxing requires Linux and linux_bwrap")
+        if not spec.os_env.sandbox.egress_rules:
+            raise ValueError("Claude native sandboxing requires explicit egress rules")
+        effective_cwd = _resolve_sandbox_cwd(str(cwd) if cwd is not None else spec.os_env.cwd)
+        config = resolve_native_claude_config(spec=spec, refresh_models=False)
+        settings_env, sources, has_helper = _claude_user_settings_env_with_sources(
+            str(effective_cwd)
+        )
+        model_env = {**os.environ, **settings_env}
+        auth = spec.executor.auth if spec.executor.auth is not None else _load_global_auth()
+        if isinstance(auth, ApiKeyAuth) and config is None:
+            for name in (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                HELPER_ENV,
+            ):
+                model_env.pop(name, None)
+            if auth.base_url:
+                model_env["ANTHROPIC_BASE_URL"] = auth.base_url
+            model_env[HELPER_ENV] = f"printf %s {shlex.quote(auth.api_key)}"
+        elif config is not None:
+            for name in native_claude_auth_env_unset(config):
+                model_env.pop(name, None)
+            model_env.update(config.env)
+            if config.api_key_helper:
+                model_env[HELPER_ENV] = config.api_key_helper
+        return resolve_claude_model_access(
+            model_env,
+            cwd=effective_cwd,
+            source_paths=sources,
+            source_env_names=_claude_credential_env_names(spec),
+            user_settings_has_api_key_helper=has_helper,
+            databricks_profile=spec.executor.profile,
+        ).with_bundle_sources(bundle_dir)
     if not is_claude_sdk_harness_name(harness):
         return None
     spec = replace(

@@ -6392,6 +6392,13 @@ def create_runner_app(
                         policy_client=server_client,
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
+                        sandboxed=(
+                            relay_spec is not None
+                            and relay_spec.executor.harness_kind == "claude-native"
+                            and relay_spec.os_env is not None
+                            and relay_spec.os_env.sandbox is not None
+                            and relay_spec.os_env.sandbox.type == "linux_bwrap"
+                        ),
                     )
         except (OSError, RuntimeError):
             _logger.warning(

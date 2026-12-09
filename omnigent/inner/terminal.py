@@ -1239,6 +1239,8 @@ class TerminalInstance:
     egress_rules: list[str] | None = None
     egress_allow_private_destinations: bool = False
     model_access: ClaudeModelAccess | None = field(default=None, repr=False)
+    relay_socket_dir: Path | None = None
+    parent_config_dir: Path | None = None
     scrollback: int = 10000
     tmux_allow_passthrough: bool = False
     tmux_start_on_attach: bool = False
@@ -2433,6 +2435,8 @@ class TerminalInstance:
                         self.os_env.close()
             finally:
                 self._remove_staged_files()
+                if self.relay_socket_dir is not None:
+                    shutil.rmtree(self.relay_socket_dir, ignore_errors=True)
                 if self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
 

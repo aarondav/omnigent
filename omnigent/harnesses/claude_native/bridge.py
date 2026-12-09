@@ -47,6 +47,7 @@ import secrets
 import select
 import selectors
 import shlex
+import shutil
 import socket
 import socketserver
 import stat
@@ -103,6 +104,7 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
+from omnigent.native.relay_transport import UnixHTTPConnection as _UnixHTTPConnection
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -1479,7 +1481,7 @@ class ClaudeNativeToolRelay:
         self,
         *,
         bridge_dir: Path,
-        httpd: ThreadingHTTPServer,
+        httpd: socketserver.BaseServer,
         advertised_url: str,
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
@@ -1526,7 +1528,8 @@ class ClaudeNativeToolRelay:
             "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
             "updated_at": time.time(),
         }
-        _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
+        with _bridge_metadata_write_lock(self._bridge_dir):
+            _publish_bridge_metadata(self._bridge_dir, _TOOL_RELAY_FILE, relay_info)
         self._relay_info = relay_info
         self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
@@ -1547,16 +1550,19 @@ class ClaudeNativeToolRelay:
 
         :returns: None.
         """
-        relay_file = self._bridge_dir / _TOOL_RELAY_FILE
         # A newer relay that overwrote the file advertises a different url
         # (this relay's socket is still bound, so its port is unique), so the
         # file is left for that relay to own.
-        if _read_json_file(relay_file).get("url") == self._advertised_url:
-            with contextlib.suppress(FileNotFoundError):
-                relay_file.unlink()
+        with _bridge_metadata_write_lock(self._bridge_dir):
+            relay_file = _bridge_metadata_path(self._bridge_dir, _TOOL_RELAY_FILE)
+            if _read_json_file(relay_file).get("url") == self._advertised_url:
+                relay_file.unlink(missing_ok=True)
+                (self._bridge_dir / _TOOL_RELAY_FILE).unlink(missing_ok=True)
         self._closed.set()
         self._httpd.shutdown()
         self._httpd.server_close()
+        if socket_path := self._relay_info.get("socket"):
+            shutil.rmtree(Path(str(socket_path)).parent, ignore_errors=True)
 
 
 def _relay_info_tool_names(relay_info: _JsonObject) -> frozenset[str]:
@@ -1957,7 +1963,7 @@ def prepare_bridge_dir(
         # bridge dir just validated rather than read from the module global, so it
         # lands in the same tree the caller asked for.
         _ensure_secure_dir(bridge_dir.parent / _APPROVAL_WAIT_DIR_NAME)
-        config = _read_json_file(bridge_dir / _CONFIG_FILE)
+        config = _read_json_file(_bridge_metadata_path(bridge_dir, _CONFIG_FILE))
         token = config.get("token") if isinstance(config, dict) else None
         if not isinstance(token, str) or not token:
             token = secrets.token_urlsafe(32)
@@ -1981,7 +1987,8 @@ def prepare_bridge_dir(
             payload["model_env"] = model_env
         if picker_values is not None:
             payload["model_picker_values"] = list(picker_values)
-        _write_json_file(bridge_dir / _CONFIG_FILE, payload)
+        payload.update({key: value for key, value in config.items() if key.startswith("_parent_")})
+        _publish_bridge_metadata(bridge_dir, _CONFIG_FILE, payload)
         if previous_session_id != conversation_id:
             # A window opened for another session must not answer this one's hooks.
             policy_allow_cache.invalidate(bridge_dir)
@@ -1999,9 +2006,14 @@ def prepare_bridge_dir(
         ):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / filename).unlink()
+            parent_path = _bridge_metadata_path(bridge_dir, filename)
+            if parent_path.parent != bridge_dir:
+                parent_path.unlink(missing_ok=True)
         # Owner-pid marker for the periodic dead-owner prune; refreshed every
         # turn so it always names the current runner. See native_bridge_common.
         native_bridge_common.write_owner_pid_marker(bridge_dir)
+        if (parent_dir := _parent_bridge_dir(bridge_dir)).exists():
+            native_bridge_common.write_owner_pid_marker(parent_dir)
     return bridge_dir
 
 
@@ -2223,7 +2235,7 @@ def read_active_session_id(bridge_dir: Path) -> str | None:
     :returns: Active Omnigent session id, e.g. ``"conv_abc123"``, or
         ``None`` when the bridge config is absent or malformed.
     """
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
     if not isinstance(config, dict):
         return None
     active = config.get("active_session_id")
@@ -2242,7 +2254,7 @@ def read_launch_model(bridge_dir: Path) -> str | None:
         ``"databricks-claude-opus-4-7"``, or ``None`` when no ucode
         profile was active at launch time.
     """
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
     if not isinstance(config, dict):
         return None
     model = config.get("launch_model")
@@ -2258,7 +2270,7 @@ def read_model_env(bridge_dir: Path) -> dict[str, str]:
         model option; empty when the session predates the record or ran
         without a ucode profile.
     """
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
     if not isinstance(config, dict):
         return {}
     model_env = config.get("model_env")
@@ -2279,7 +2291,7 @@ def read_model_picker_values(bridge_dir: Path) -> list[str]:
     :returns: Picker values, e.g. ``["system.ai.glm-5-3"]``; empty when the
         launch recorded no catalog (an older session, or a failed probe).
     """
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
     if not isinstance(config, dict):
         return []
     values = config.get("model_picker_values")
@@ -2319,7 +2331,7 @@ def record_model_vocabulary(
     # concurrent bridge preparation's config — sandbox settings included —
     # with its own stale read.
     with _bridge_metadata_write_lock(bridge_dir):
-        config = _read_json_file(bridge_dir / _CONFIG_FILE)
+        config = _read_json_file(_bridge_metadata_path(bridge_dir, _CONFIG_FILE))
         if not isinstance(config, dict) or not config:
             # No prepared bridge config yet (missing/malformed reads as {}):
             # recording would materialize an incomplete bridge dir that has
@@ -2341,7 +2353,7 @@ def record_model_vocabulary(
             config["launch_model"] = launch_model
             changed = True
         if changed:
-            _write_json_file(bridge_dir / _CONFIG_FILE, config)
+            _publish_bridge_metadata(bridge_dir, _CONFIG_FILE, config)
 
 
 @contextlib.contextmanager
@@ -2355,6 +2367,40 @@ def _bridge_metadata_write_lock(bridge_dir: Path) -> Iterator[None]:
         yield
 
 
+def _parent_bridge_dir(bridge_dir: Path) -> Path:
+    return bridge_dir.with_name(f"{bridge_dir.name}-parent")
+
+
+def _bridge_metadata_path(bridge_dir: Path, filename: str) -> Path:
+    parent_dir = _parent_bridge_dir(bridge_dir)
+    return (parent_dir if parent_dir.exists() else bridge_dir) / filename
+
+
+def _read_bridge_metadata(bridge_dir: Path, filename: str) -> _JsonObject:
+    """Read parent authority when isolated; never recover it from a child mirror."""
+    with bridge_metadata_file(bridge_dir, filename) as path:
+        return _read_json_file(path)
+
+
+@contextlib.contextmanager
+def bridge_metadata_file(bridge_dir: Path, filename: str) -> Iterator[Path]:
+    """Keep parent-side routing files outside child grants and under the metadata lock."""
+    if not _parent_bridge_dir(bridge_dir).exists():
+        yield bridge_dir / filename
+    else:
+        with _bridge_metadata_write_lock(bridge_dir):
+            yield _bridge_metadata_path(bridge_dir, filename)
+
+
+def _publish_bridge_metadata(bridge_dir: Path, filename: str, payload: _JsonObject) -> None:
+    """Commit parent authority before its sanitized child mirror, with the lock held."""
+    destination = _bridge_metadata_path(bridge_dir, filename)
+    if destination.parent != bridge_dir:
+        _write_json_file(destination, payload)
+        payload = {key: value for key, value in payload.items() if not key.startswith("_parent_")}
+    _write_json_file(bridge_dir / filename, payload)
+
+
 def read_bridge_id(bridge_dir: Path) -> str | None:
     """
     Read the opaque bridge id from bridge config.
@@ -2363,7 +2409,7 @@ def read_bridge_id(bridge_dir: Path) -> str | None:
     :returns: Opaque bridge id, e.g. ``"bridge_abc123"``, or
         ``None`` when the bridge config is absent or malformed.
     """
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
     if not isinstance(config, dict):
         return None
     bridge_id = config.get("bridge_id")
@@ -2381,15 +2427,50 @@ def write_active_session_id(bridge_dir: Path, session_id: str) -> None:
     :raises RuntimeError: If the bridge config does not exist.
     """
     with _bridge_metadata_write_lock(bridge_dir):
-        config = _read_json_file(bridge_dir / _CONFIG_FILE)
+        config = _read_json_file(_bridge_metadata_path(bridge_dir, _CONFIG_FILE))
         if not config:
             raise RuntimeError(f"bridge config missing: {bridge_dir / _CONFIG_FILE}")
         config["active_session_id"] = session_id
         config["conversation_id"] = session_id
         config["updated_at"] = time.time()
-        _write_json_file(bridge_dir / _CONFIG_FILE, config)
+        _publish_bridge_metadata(bridge_dir, _CONFIG_FILE, config)
     # The new session's policies were never checked.
     policy_allow_cache.invalidate(bridge_dir)
+
+
+def permission_hook_config_path(bridge_dir: Path) -> Path:
+    """Find the parent-only config without trusting child-writable metadata."""
+    return _bridge_metadata_path(bridge_dir, _PERMISSION_HOOK_FILE)
+
+
+def isolate_permission_hook_config(
+    bridge_dir: Path, *, notification_socket_dir: Path | None = None
+) -> Path:
+    """Persist credentials and routing authority outside every child bridge mount."""
+    with _bridge_metadata_write_lock(bridge_dir):
+        source = permission_hook_config_path(bridge_dir)
+        permission_config = _read_json_file(source)
+        snapshots = {
+            filename: _read_json_file(_bridge_metadata_path(bridge_dir, filename))
+            for filename in (
+                _CONFIG_FILE,
+                _TMUX_FILE,
+                _TOOL_RELAY_FILE,
+                _STATE_FILE,
+                *(path.name for path in bridge_dir.glob("*_forwarder.json")),
+            )
+        }
+        if notification_socket_dir is not None:
+            snapshots[_CONFIG_FILE]["_parent_notification_socket_dir"] = str(
+                notification_socket_dir.resolve()
+            )
+        destination = _parent_bridge_dir(bridge_dir) / _PERMISSION_HOOK_FILE
+        _write_json_file(destination, permission_config)
+        for filename, payload in snapshots.items():
+            _publish_bridge_metadata(bridge_dir, filename, payload)
+        native_bridge_common.write_owner_pid_marker(destination.parent)
+        (bridge_dir / _PERMISSION_HOOK_FILE).unlink(missing_ok=True)
+        return destination
 
 
 def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:
@@ -2402,7 +2483,8 @@ def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:
         "ap_auth_headers": {"Authorization": "Bearer token"}}``.
         Empty dict when the file is absent or malformed.
     """
-    payload = _read_json_file(bridge_dir / _PERMISSION_HOOK_FILE)
+    with _bridge_metadata_write_lock(bridge_dir):
+        payload = _read_json_file(permission_hook_config_path(bridge_dir))
     return payload if isinstance(payload, dict) else {}
 
 
@@ -2416,17 +2498,20 @@ def update_permission_hook_auth_headers(
     :param headers: Fresh server request headers.
     :returns: ``True`` when the hook config existed and was updated.
     """
-    path = bridge_dir / _PERMISSION_HOOK_FILE
-    payload = _read_json_file(path)
-    if not payload:
-        return False
-    payload["ap_auth_headers"] = dict(headers)
-    payload["updated_at"] = time.time()
-    _write_json_file(path, payload)
+    with _bridge_metadata_write_lock(bridge_dir):
+        path = permission_hook_config_path(bridge_dir)
+        payload = _read_json_file(path)
+        if not payload:
+            return False
+        payload["ap_auth_headers"] = dict(headers)
+        payload["updated_at"] = time.time()
+        _write_json_file(path, payload)
     return True
 
 
-def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) -> _JsonObject:
+def build_mcp_config(
+    bridge_dir: Path, *, python_executable: str | None = None, socket_dir: Path | None = None
+) -> _JsonObject:
     """
     Build the Claude Code MCP config for the Omnigent bridge server.
 
@@ -2439,7 +2524,10 @@ def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) 
     return {
         "mcpServers": {
             _MCP_SERVER_NAME: _serve_mcp_entry(
-                python_executable or sys.executable, str(bridge_dir), str(_TRUSTED_PARENT)
+                python_executable or sys.executable,
+                str(bridge_dir),
+                str(_TRUSTED_PARENT),
+                socket_dir=str(socket_dir) if socket_dir is not None else None,
             )
         }
     }
@@ -2838,14 +2926,15 @@ def build_hook_settings(
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
     if ap_server_url:
-        _write_json_file(
-            bridge_dir / _PERMISSION_HOOK_FILE,
-            {
-                "ap_server_url": ap_server_url,
-                "ap_auth_headers": ap_auth_headers or {},
-                "updated_at": time.time(),
-            },
-        )
+        with _bridge_metadata_write_lock(bridge_dir):
+            _write_json_file(
+                permission_hook_config_path(bridge_dir),
+                {
+                    "ap_server_url": ap_server_url,
+                    "ap_auth_headers": ap_auth_headers or {},
+                    "updated_at": time.time(),
+                },
+            )
         # ``PermissionRequest`` fires only when Claude is about to
         # show its TUI permission prompt — that's exactly the
         # interception point we want for routing to the web UI.
@@ -3688,7 +3777,7 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
         with (bridge_dir / _HOOKS_FILE).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(envelope, separators=(",", ":")) + "\n")
 
-        state = _read_json_file(bridge_dir / _STATE_FILE)
+        state = _read_json_file(_bridge_metadata_path(bridge_dir, _STATE_FILE))
         if not isinstance(state, dict):
             state = {}
         event_name = payload.get("hook_event_name")
@@ -3716,8 +3805,8 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
             if isinstance(transcript_path, str) and transcript_path:
                 state["transcript_path"] = transcript_path
             if isinstance(claude_session_id, str) and claude_session_id:
+                seen = _seen_claude_session_ids(state)
                 state["claude_session_id"] = claude_session_id
-                seen = read_seen_claude_session_ids(bridge_dir)
                 seen.add(claude_session_id)
                 state["seen_claude_session_ids"] = sorted(seen)
             if event_name == "Stop":
@@ -3733,7 +3822,7 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 pinned,
             )
         state["updated_at"] = time.time()
-        _write_json_file(bridge_dir / _STATE_FILE, state)
+        _publish_bridge_metadata(bridge_dir, _STATE_FILE, state)
 
 
 def read_transcript_path(bridge_dir: Path) -> Path | None:
@@ -3744,7 +3833,7 @@ def read_transcript_path(bridge_dir: Path) -> Path | None:
     :returns: Transcript path, or ``None`` when hooks have not
         reported one yet.
     """
-    state = _read_json_file(bridge_dir / _STATE_FILE)
+    state = _read_bridge_metadata(bridge_dir, _STATE_FILE)
     raw = state.get("transcript_path") if isinstance(state, dict) else None
     if not isinstance(raw, str) or not raw:
         return None
@@ -3769,7 +3858,7 @@ def read_claude_session_id(bridge_dir: Path) -> str | None:
         when no hook has yet reported one (the first poll after a
         cold launch).
     """
-    state = _read_json_file(bridge_dir / _STATE_FILE)
+    state = _read_bridge_metadata(bridge_dir, _STATE_FILE)
     raw = state.get("claude_session_id") if isinstance(state, dict) else None
     if not isinstance(raw, str) or not raw:
         return None
@@ -3816,7 +3905,7 @@ class BackgroundAgentsAfterTurnReader:
 
         :returns: ``True`` between that ``Stop`` and the next main-session turn.
         """
-        state = _read_json_file(self._bridge_dir / _STATE_FILE)
+        state = _read_bridge_metadata(self._bridge_dir, _STATE_FILE)
         raw = state.get("background_agents_after_turn") if isinstance(state, dict) else None
         transcript_path = raw.get("transcript_path") if isinstance(raw, dict) else None
         offset = raw.get("transcript_offset") if isinstance(raw, dict) else None
@@ -3870,7 +3959,10 @@ def read_seen_claude_session_ids(bridge_dir: Path) -> set[str]:
     :returns: Claude session uuid strings, e.g.
         ``{"a1b2c3d4-1234-5678-9abc-def012345678"}``.
     """
-    state = _read_json_file(bridge_dir / _STATE_FILE)
+    return _seen_claude_session_ids(_read_bridge_metadata(bridge_dir, _STATE_FILE))
+
+
+def _seen_claude_session_ids(state: _JsonObject) -> set[str]:
     if not isinstance(state, dict):
         return set()
     seen: set[str] = set()
@@ -5214,7 +5306,8 @@ def write_tmux_target(
     }
     if pid is not None:
         payload["pid"] = pid
-    _write_json_file(bridge_dir / _TMUX_FILE, payload)
+    with _bridge_metadata_write_lock(bridge_dir):
+        _publish_bridge_metadata(bridge_dir, _TMUX_FILE, payload)
 
 
 @delivery_diagnostics.trace_delivery(
@@ -6694,7 +6787,7 @@ def display_cost_approval_popup(
     launch_cost_popup(
         info["socket_path"],
         info["tmux_target"],
-        config_file if config_file is not None else bridge_dir / _PERMISSION_HOOK_FILE,
+        config_file if config_file is not None else permission_hook_config_path(bridge_dir),
         session_id=session_id,
         elicitation_id=elicitation_id,
         message=message,
@@ -6776,26 +6869,6 @@ def _control_connection(server: _JsonObject) -> HTTPConnection:
     if not isinstance(url, str):
         raise RuntimeError("Claude native bridge server file is missing socket/url")
     return HTTPConnection(urllib.parse.urlsplit(url).netloc, timeout=_TOOLS_CHANGED_POST_TIMEOUT_S)
-
-
-class _UnixHTTPConnection(HTTPConnection):
-    """
-    :class:`HTTPConnection` over a Unix domain socket instead of TCP.
-
-    :param socket_path: Path of the listening socket.
-    :param timeout: Connect and read timeout in seconds.
-    """
-
-    def __init__(self, socket_path: str, *, timeout: float) -> None:
-        super().__init__("localhost", timeout=timeout)
-        self._socket_path = socket_path
-
-    def connect(self) -> None:
-        """Connect to the socket path instead of resolving a TCP host."""
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        sock.connect(self._socket_path)
-        self.sock = sock
 
 
 def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) -> None:
@@ -7132,7 +7205,7 @@ def claude_pane_ready(bridge_dir: Path) -> bool:
     :param bridge_dir: Bridge directory path.
     :returns: ``True`` when the pane renders the chat input box.
     """
-    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    payload = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(payload, dict):
         return False
     socket_path = payload.get("socket_path")
@@ -7258,7 +7331,7 @@ def has_pending_user_prompt(bridge_dir: Path) -> bool:
     if _has_approval_wait(bridge_dir):
         delivery_diagnostics.record_pending_prompt("hook_wait")
         return True
-    info = _read_json_file(bridge_dir / _TMUX_FILE)
+    info = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(info, dict):
         return False
     socket_path, target = info.get("socket_path"), info.get("tmux_target")
@@ -7286,7 +7359,7 @@ def input_box_reads_clear(bridge_dir: Path, *, repaint: bool = False) -> bool:
     :returns: ``True`` when the box reads clear; ``False`` when it does not or
         the pane is not advertised.
     """
-    info = _read_json_file(bridge_dir / _TMUX_FILE)
+    info = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(info, dict):
         return False
     socket_path, target = info.get("socket_path"), info.get("tmux_target")
@@ -7312,7 +7385,7 @@ def terminal_dialog_pending(bridge_dir: Path) -> bool:
     :returns: ``True`` while such a dialog is on screen; ``False`` once it
         closed, or when the pane cannot be read.
     """
-    info = _read_json_file(bridge_dir / _TMUX_FILE)
+    info = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(info, dict):
         return False
     socket_path, target = info.get("socket_path"), info.get("tmux_target")
@@ -7342,7 +7415,7 @@ def model_switch_acknowledged(bridge_dir: Path, *, command: str) -> bool:
         echo on the pane; ``False`` when it does not, the echo is not on
         screen, or the pane cannot be read.
     """
-    info = _read_json_file(bridge_dir / _TMUX_FILE)
+    info = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(info, dict):
         return False
     socket_path, target = info.get("socket_path"), info.get("tmux_target")
@@ -7427,7 +7500,7 @@ def acknowledge_auto_mode_billing_notice(
     try:
         try:
             with _bridge_injection_file_lock(bridge_dir).acquire(timeout=0):
-                info = _read_json_file(bridge_dir / _TMUX_FILE)
+                info = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
                 if not isinstance(info, dict):
                     return False
                 socket_path, target = info.get("socket_path"), info.get("tmux_target")
@@ -8804,7 +8877,7 @@ def read_tmux_target(bridge_dir: Path) -> dict[str, str] | None:
     :returns: ``{"socket_path": ..., "tmux_target": ...}``, or ``None`` when
         the file is absent or lacks valid fields.
     """
-    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    payload = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     socket_path = payload.get("socket_path") if isinstance(payload, dict) else None
     tmux_target = payload.get("tmux_target") if isinstance(payload, dict) else None
     if isinstance(socket_path, str) and isinstance(tmux_target, str):
@@ -8845,6 +8918,7 @@ def start_tool_relay(
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    sandboxed: bool = False,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -8904,8 +8978,21 @@ def start_tool_relay(
         session_id=session_id,
         bridge_dir=bridge_dir,
         file_change_observer=file_change_observer,
+        sandboxed=sandboxed,
     )
-    httpd, advertised_url = _start_bridge_http_server(handler_cls)
+    socket_path: Path | None = None
+    if sandboxed:
+        socket_dir = prepare_relay_socket_dir()
+        try:
+            httpd, socket_path = _start_unix_control_server(
+                handler_cls, root=socket_dir, socket_name="relay.sock"
+            )
+        except BaseException:
+            shutil.rmtree(socket_dir, ignore_errors=True)
+            raise
+        advertised_url = f"http://{socket_dir.name}.localhost"
+    else:
+        httpd, advertised_url = _start_bridge_http_server(handler_cls)
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
@@ -8915,12 +9002,16 @@ def start_tool_relay(
     }
     if session_id is not None:
         relay_info["session_id"] = session_id
-    _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
+    if socket_path is not None:
+        relay_info["socket"] = str(socket_path)
+    with _bridge_metadata_write_lock(bridge_dir):
+        _publish_bridge_metadata(bridge_dir, _TOOL_RELAY_FILE, relay_info)
     # token_urlsafe's alphabet is [A-Za-z0-9_-], safe inside single quotes.
     # Hooks source this file whenever they run, so it is replaced whole.
     _write_private_file(
         bridge_dir / _TOOL_RELAY_ENV_FILE,
-        f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
+        f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n"
+        + f"OMNIGENT_RELAY_SOCKET={shlex.quote(str(socket_path) if socket_path else '')}\n",
     )
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
@@ -9051,6 +9142,9 @@ def _start_http_ingress(
 
 def _start_unix_control_server(
     handler_cls: type[BaseHTTPRequestHandler],
+    *,
+    root: Path | None = None,
+    socket_name: str | None = None,
 ) -> tuple[socketserver.BaseServer, Path]:
     """
     Bind the control server to a Unix domain socket and return it with the path.
@@ -9069,7 +9163,7 @@ def _start_unix_control_server(
     from omnigent.inner._proc import process_alive
     from omnigent.runtime.harnesses.paths import resolve_harness_tmp_parent
 
-    root = resolve_harness_tmp_parent()
+    root = root if root is not None else resolve_harness_tmp_parent()
     # A configured root may be nested (``OMNIGENT_HARNESS_TMP_PARENT=.tmp/oa``);
     # only the leaf must be owner-only.
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -9082,7 +9176,7 @@ def _start_unix_control_server(
         if owner == os.getpid() or not process_alive(owner):
             with contextlib.suppress(OSError):
                 stale.unlink()
-    socket_path = root / f"{_MCP_SOCKET_PREFIX}{os.getpid()}{_MCP_SOCKET_SUFFIX}"
+    socket_path = root / (socket_name or f"{_MCP_SOCKET_PREFIX}{os.getpid()}{_MCP_SOCKET_SUFFIX}")
 
     class _UnixControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         """Threaded HTTP server on a Unix socket; removes the socket file on close."""
@@ -9231,6 +9325,7 @@ def _tool_relay_handler_factory(
     session_id: str | None = None,
     bridge_dir: Path | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    sandboxed: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -9277,6 +9372,7 @@ def _tool_relay_handler_factory(
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
+                "/hook/claude/permission-request",
             ):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -9314,6 +9410,21 @@ def _tool_relay_handler_factory(
                 return
             if self.path == "/hook/claude/event":
                 self._handle_claude_hook(payload)
+                return
+            if self.path == "/hook/claude/permission-request":
+                if not sandboxed or bridge_dir is None:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                active_session = read_active_session_id(bridge_dir)
+                if not active_session:
+                    self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+                self._proxy_parked_request(
+                    payload,
+                    "/hooks/permission-request",
+                    watch_disconnect=True,
+                    session_override=active_session,
+                )
                 return
             if self.path == "/policies/evaluate":
                 self._handle_policy_evaluate(payload)
@@ -9375,8 +9486,11 @@ def _tool_relay_handler_factory(
             from omnigent.harnesses.claude_native.hook import record_hook_payload
 
             if bridge_dir is None or (
-                payload.get("hook_event_name") == "SessionStart"
-                and payload.get("source") in ("clear", "resume")
+                not sandboxed
+                and (
+                    payload.get("hook_event_name") == "SessionStart"
+                    and payload.get("source") in ("clear", "resume")
+                )
             ):
                 self.send_error(HTTPStatus.CONFLICT)
                 return
@@ -9430,7 +9544,17 @@ def _tool_relay_handler_factory(
 
             raw_event = payload.get("hook_event_name")
             hook_event = raw_event if isinstance(raw_event, str) else ""
-            if policy_client is None or session_id is None:
+            evaluation_session = (
+                read_active_session_id(bridge_dir)
+                if sandboxed and bridge_dir is not None
+                else session_id
+            )
+            if policy_client is None or evaluation_session is None:
+                if sandboxed:
+                    self._respond_hook_output(
+                        fail_ask_hook_output(hook_event, "active session unavailable")
+                    )
+                    return
                 self._respond_hook_output(None)
                 return
             eval_request = hook_payload_to_evaluation_request(hook_event, payload)
@@ -9451,7 +9575,7 @@ def _tool_relay_handler_factory(
             }
             import urllib.parse as _up
 
-            url = f"/v1/sessions/{_up.quote(session_id, safe='')}/policies/evaluate"
+            url = f"/v1/sessions/{_up.quote(evaluation_session, safe='')}/policies/evaluate"
             cache_generation = (
                 policy_allow_cache.generation(bridge_dir) if bridge_dir is not None else None
             )
@@ -9459,7 +9583,7 @@ def _tool_relay_handler_factory(
             # sessions must not get a window from that answer.
             relay_session_active = bridge_dir is not None and read_active_session_id(
                 bridge_dir
-            ) in (None, session_id)
+            ) in (None, evaluation_session)
             requested_at = time.time()
             verdict: object = None
             last_error: str | None = None
@@ -9578,12 +9702,22 @@ def _tool_relay_handler_factory(
             self._proxy_parked_request(payload, "/hooks/pi-extension-ui", watch_disconnect=True)
 
         def _proxy_parked_request(
-            self, payload: _JsonObject, path: str, *, watch_disconnect: bool = False
+            self,
+            payload: _JsonObject,
+            path: str,
+            *,
+            watch_disconnect: bool = False,
+            session_override: str | None = None,
         ) -> None:
-            if policy_client is None or session_id is None:
+            target_session = session_override or (
+                read_active_session_id(bridge_dir)
+                if sandboxed and bridge_dir is not None
+                else session_id
+            )
+            if policy_client is None or target_session is None:
                 self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
                 return
-            session_component = urllib.parse.quote(session_id, safe="")
+            session_component = urllib.parse.quote(target_session, safe="")
             url = f"/v1/sessions/{session_component}{path}"
             future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
             try:
@@ -10188,7 +10322,7 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
     :returns: Normalized tool schema dicts. Missing or malformed
         relay files return an empty list.
     """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    relay = _read_bridge_metadata(bridge_dir, _TOOL_RELAY_FILE)
     raw_tools = relay.get("tools") if isinstance(relay, dict) else None
     if not isinstance(raw_tools, list):
         return []
@@ -10209,7 +10343,7 @@ def _call_relay_tool(
     :param arguments: Decoded tool arguments.
     :returns: MCP tool-call result.
     """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    relay = _read_bridge_metadata(bridge_dir, _TOOL_RELAY_FILE)
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
@@ -10230,7 +10364,9 @@ def _call_relay_tool(
         if cancelled is not None and cancelled.is_set():
             return _mcp_error("Omnigent tool call cancelled before dispatch")
         first_connection = _startup_trace.record("relay_connection_attempt")
-        with request.urlopen(req, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as resp:
+        from omnigent.native.relay_transport import open_relay_request
+
+        with open_relay_request(relay, req, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as resp:
             if first_connection:
                 _startup_trace.record(
                     "relay_connection_failed"
@@ -10450,7 +10586,7 @@ def read_permission_mode(bridge_dir: Path) -> str | None:
     :returns: The ``--permission-mode`` value rendered in the pane, e.g.
         ``"auto"``, or ``None`` when it cannot be determined.
     """
-    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    payload = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(payload, dict):
         return None
     socket_path = payload.get("socket_path")
@@ -10474,7 +10610,7 @@ def read_btw_overlay(bridge_dir: Path) -> BtwOverlay | None:
         ``/tmp/omnigent/claude-native/<digest>``.
     :returns: The parsed overlay, or ``None``.
     """
-    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    payload = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(payload, dict):
         return None
     socket_path = payload.get("socket_path")
@@ -10498,7 +10634,7 @@ def read_pane_signals(bridge_dir: Path) -> PaneSignals:
         ``/tmp/omnigent/claude-native/<digest>``.
     :returns: The parsed pane signals (fields ``None`` when absent).
     """
-    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    payload = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(payload, dict):
         return PaneSignals()
     socket_path = payload.get("socket_path")
@@ -10529,7 +10665,7 @@ def dismiss_btw_overlay(bridge_dir: Path) -> bool:
         ``/tmp/omnigent/claude-native/<digest>``.
     :returns: True when an Escape was sent, False when no overlay was shown.
     """
-    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    payload = _read_bridge_metadata(bridge_dir, _TMUX_FILE)
     if not isinstance(payload, dict):
         return False
     socket_path = payload.get("socket_path")
@@ -12670,6 +12806,22 @@ def _wait_for_server_info(
         if cancelled is not None and cancelled.is_set():
             raise RuntimeError("Claude native bridge notification was cancelled")
         payload = _read_json_file(path)
+        if _parent_bridge_dir(bridge_dir).exists():
+            config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
+            socket_dir = config.get("_parent_notification_socket_dir")
+            socket_path = payload.get("socket")
+            if (
+                not isinstance(socket_dir, str)
+                or not isinstance(socket_path, str)
+                or not Path(socket_path).is_absolute()
+                or Path(socket_path).resolve().parent != Path(socket_dir)
+                or not Path(socket_path).is_socket()
+                or payload.get("token") != config.get("token")
+                or payload.get("url")
+            ):
+                payload = {}
+            else:
+                payload = {"socket": socket_path, "token": config["token"]}
         if (
             isinstance(payload, dict)
             and payload.get("token")

@@ -643,6 +643,7 @@ def register_resource_routes(
                 from omnigent.harnesses.claude_native.caller_settings import (
                     prepare_claude_caller_settings,
                 )
+                from omnigent.harnesses.claude_native.sandbox import prepare_native_claude_sandbox
                 from omnigent.runner.identity import (
                     runner_mcp_disabled_servers_active_harnesses,
                 )
@@ -653,6 +654,9 @@ def register_resource_routes(
                     args_start=settings_start,
                     active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
                     selected_command=settings_command,
+                )
+                await asyncio.to_thread(
+                    prepare_native_claude_sandbox, instance, bridge_dir_for_bridge_id(bridge_id)
                 )
 
         bridge_inject = bool(body.get("bridge_inject_dir"))
