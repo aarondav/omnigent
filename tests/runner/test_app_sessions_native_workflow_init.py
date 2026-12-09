@@ -524,34 +524,11 @@ async def test_launch_native_terminal_creates_when_absent(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["launch", "ensure"])
-@pytest.mark.parametrize(
-    ("sandboxed", "requested", "lookup_error"),
-    [
-        (False, False, None),
-        (True, True, RuntimeError),
-        (False, True, None),
-        (False, False, OmnigentError),
-        (False, False, RuntimeError),
-    ],
-    ids=[
-        "ordinary",
-        "already-sandboxed",
-        "sandbox-requested",
-        "lookup-outage",
-        "unexpected-error",
-    ],
-)
 async def test_launch_native_terminal_skips_when_terminal_exists(
     tmp_path: Path,
     operation: str,
-    sandboxed: bool,
-    requested: bool,
-    lookup_error: type[Exception] | None,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Reuse must preserve live containment without rebuilding skills or hiding spec outages."""
-    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-    from omnigent.inner.sandbox import SandboxPolicy
+    """Reopening an existing terminal must not resolve specs or rebuild skills."""
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.native import _ensure_native_terminal, _launch_native_terminal
     from omnigent.terminals.registry import TerminalRegistry
@@ -563,9 +540,6 @@ async def test_launch_native_terminal_skips_when_terminal_exists(
         running=True,
         private_dir=tmp_path,
         socket_path=tmp_path / "tmux.sock",
-        sandbox_policy=SandboxPolicy("linux_bwrap", True, [], [], [], False)
-        if sandboxed
-        else None,
     )
     terminal_registry._by_conversation["conv_x"] = {("claude", "main"): instance}
     registry = SessionResourceRegistry(terminal_registry)
@@ -580,13 +554,7 @@ async def test_launch_native_terminal_skips_when_terminal_exists(
 
     async def resolve_spec() -> AgentSpec:
         lookup_file.write_text("resolved")
-        if lookup_error is not None:
-            raise lookup_error("spec unavailable")
-        return AgentSpec(
-            spec_version=1,
-            name="reuse-agent",
-            os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec()) if requested else None,
-        )
+        raise RuntimeError("spec unavailable")
 
     async def reuse() -> object:
         if operation == "launch":
@@ -602,23 +570,13 @@ async def test_launch_native_terminal_skips_when_terminal_exists(
             ctx,
             ensure_locks={},
             build_context=build_context,
-            resolve_agent_spec=resolve_spec,
         )
         assert response is not None
         return response.status_code == 200
 
-    if not sandboxed and requested:
-        with pytest.raises(ValueError, match="fresh native session"):
-            await reuse()
-    elif not sandboxed and lookup_error is RuntimeError:
-        with pytest.raises(RuntimeError, match="spec unavailable"):
-            await reuse()
-    else:
-        assert await reuse() is True
-    assert lookup_file.exists() is not sandboxed
+    assert await reuse() is True
+    assert not lookup_file.exists()
     assert not skills_file.exists()
-    if not sandboxed and lookup_error is OmnigentError:
-        assert "reusing the unsandboxed terminal" in caplog.text
 
 
 @pytest.mark.asyncio

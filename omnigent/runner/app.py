@@ -3741,11 +3741,6 @@ def create_runner_app(
                 _launch_pre = _claude_pre_launch
                 _launch_build = _claude_build_context
 
-                async def _claude_resolve_spec() -> AgentSpec | None:
-                    return await _resolve_session_agent_spec(session_id)
-
-                _launch_resolve_spec = _claude_resolve_spec
-
             elif harness_name == "codex-native":
 
                 async def _codex_pre_launch(has_terminal: bool) -> PreLaunchResult:

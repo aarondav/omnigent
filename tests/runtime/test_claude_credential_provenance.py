@@ -156,7 +156,7 @@ def test_native_model_access_keeps_provider_credentials_parent_side(
             sandbox=OSEnvSandboxSpec(type="linux_bwrap", egress_rules=["GET example.com/**"])
         ),
     )
-    access = workflow.claude_terminal_model_access(spec)
+    access = workflow._build_claude_terminal_model_access(spec)
     assert access is not None
     assert access.credential() == "parent-only-custom-key"
     environment = dict(os.environ)

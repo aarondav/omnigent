@@ -15,6 +15,18 @@ if TYPE_CHECKING:
     from omnigent.spec.types import OSEnvSpec
 
 
+def reject_native_claude_spec_os_env(os_env: OSEnvSpec | None) -> None:
+    """Preserve the generated Files-panel environment, but refuse launch overrides."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.native.native_terminal import reject_unsupported_native_os_env
+
+    if os_env is not None and os_env not in (
+        OSEnvSpec(cwd=".", sandbox=OSEnvSandboxSpec(type="none")),
+        OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+    ):
+        reject_unsupported_native_os_env(os_env)
+
+
 def validate_native_claude_os_env(os_env: OSEnvSpec | None, *, resume: bool = False) -> None:
     """Accept only fresh, filtered Linux launches; never downgrade a request."""
     if os_env is None:

@@ -1843,7 +1843,11 @@ def test_explicit_claude_os_env_is_refused_before_launch(
 ) -> None:
     """Explicit isolation must never silently become an unsandboxed native launch."""
     os_env = OSEnvSpec(
-        sandbox=(OSEnvSandboxSpec(type=sandbox_type) if sandbox_type is not None else None)
+        sandbox=(
+            OSEnvSandboxSpec(type=sandbox_type, egress_rules=["GET example.com/**"])
+            if sandbox_type is not None
+            else None
+        )
     )
     with pytest.raises(
         click.ClickException, match="refusing to launch without the requested isolation"
@@ -1862,17 +1866,52 @@ def test_explicit_claude_os_env_is_refused_before_launch(
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="native containment is Linux-only")
-def test_materialized_claude_sandbox_is_inherited_by_shells(tmp_path: Path) -> None:
-    """The native wrapper and its tools must share the explicit isolation policy."""
+@pytest.mark.parametrize(
+    ("route", "default_shape"),
+    [("model-access", False), ("terminal", False), ("model-access", True)],
+    ids=["model-sandbox-refused", "terminal-sandbox-refused", "default-wrapper-allowed"],
+)
+@pytest.mark.asyncio
+async def test_native_claude_spec_os_env_is_refused_before_setup(
+    tmp_path: Path, route: str, default_shape: bool
+) -> None:
+    """A valid bundle policy must not activate the unfinished native sandbox path."""
+    from omnigent.runner.native.orchestration import _auto_create_claude_terminal
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.runtime.workflow import claude_terminal_model_access
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
     os_env = OSEnvSpec(
         sandbox=OSEnvSandboxSpec(type="linux_bwrap", egress_rules=["GET example.com/**"])
     )
-    path = claude_native._materialize_claude_agent_spec(tmp_path, os_env=os_env)
-    spec = load_omnigent_yaml(path)
-    assert spec.os_env.sandbox.type == "linux_bwrap"
-    assert spec.os_env.sandbox.egress_rules == ["GET example.com/**"]
-    assert all(terminal.os_env == "inherit" for terminal in spec.terminals.values())
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        os_env=os_env,
+    )
+    if default_shape:
+        spec = load_omnigent_yaml(claude_native._materialize_claude_agent_spec(tmp_path))
+        assert claude_terminal_model_access(spec, cwd=tmp_path) is None
+        return
+
+    def refuse_io(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Native isolation must be refused before host I/O")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse_io)) as client:
+        with pytest.raises(
+            click.ClickException,
+            match="Native OS-environment launch requests are not supported yet",
+        ):
+            if route == "model-access":
+                claude_terminal_model_access(spec, cwd=tmp_path)
+            else:
+                await _auto_create_claude_terminal(
+                    "inert-native-session",
+                    SessionResourceRegistry(None),
+                    lambda *_: None,
+                    server_client=client,
+                    agent_spec=spec,
+                )
 
 
 def test_remote_run_preflights_local_claude_binary(

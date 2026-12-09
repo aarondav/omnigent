@@ -1531,6 +1531,24 @@ def claude_terminal_model_access(
     cwd: str | Path | None = None,
 ) -> ClaudeModelAccess | None:
     """Derive automatic terminal model access from the owning Claude SDK session."""
+    if (effective_harness or spec.executor.harness_kind) == "claude-native":
+        from omnigent.harnesses.claude_native.sandbox import reject_native_claude_spec_os_env
+
+        reject_native_claude_spec_os_env(spec.os_env)
+        return None
+    return _build_claude_terminal_model_access(
+        spec, bundle_dir=bundle_dir, effective_harness=effective_harness, cwd=cwd
+    )
+
+
+def _build_claude_terminal_model_access(
+    spec: AgentSpec,
+    *,
+    bundle_dir: Path | None = None,
+    effective_harness: str | None = None,
+    cwd: str | Path | None = None,
+) -> ClaudeModelAccess | None:
+    """Build model access internally; native sandbox activation is not exposed yet."""
     from omnigent.inner.claude_model_access import HELPER_ENV, resolve_claude_model_access
     from omnigent.inner.claude_sdk_executor import (
         _claude_user_settings_env_with_sources,

@@ -9760,6 +9760,10 @@ async def _auto_create_claude_terminal(
     """
     from pathlib import Path
 
+    from omnigent.harnesses.claude_native.sandbox import reject_native_claude_spec_os_env
+
+    reject_native_claude_spec_os_env(_agent_os_env_from_spec(agent_spec))
+
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
         apply_claude_launch_mcp_policy,
@@ -10713,8 +10717,6 @@ async def _auto_create_claude_terminal(
     )
 
     async def prepare_settings(instance: TerminalInstance) -> None:
-        from omnigent.harnesses.claude_native.sandbox import prepare_native_claude_sandbox
-
         await prepare_claude_caller_settings(
             instance,
             bridge_dir=bridge_dir,
@@ -10722,7 +10724,6 @@ async def _auto_create_claude_terminal(
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             selected_command=launch_command,
         )
-        await asyncio.to_thread(prepare_native_claude_sandbox, instance, bridge_dir)
 
     timings.mark("prepare_terminal")
     try:
@@ -11541,35 +11542,6 @@ def _start_claude_relay_after_launch(ctx: NativeLaunchContext) -> None:
     task.add_done_callback(_CLAUDE_RELAY_START_TASKS.discard)
 
 
-async def _check_claude_terminal_reuse(
-    instance: TerminalInstance | None,
-    ctx: NativeLaunchContext,
-    resolve_agent_spec: Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None,
-) -> None:
-    policy = getattr(instance, "sandbox_policy", None)
-    if policy is not None and policy.active:
-        return
-    spec = ctx.agent_spec
-    if resolve_agent_spec is not None:
-        try:
-            spec = await resolve_agent_spec()
-        except OmnigentError:
-            _logger.warning(
-                "Claude terminal spec resolution failed; reusing the unsandboxed terminal: "
-                "session=%s",
-                ctx.session_id,
-                exc_info=True,
-            )
-            return
-    requested = _agent_os_env_from_spec(spec)
-    if (
-        requested is not None
-        and requested.sandbox is not None
-        and requested.sandbox.type != "none"
-    ):
-        raise ValueError("Sandboxed Claude requires a fresh native session")
-
-
 async def _launch_native_terminal(
     harness_name: str,
     ctx: NativeLaunchContext,
@@ -11593,9 +11565,8 @@ async def _launch_native_terminal(
     same state the inline arms did. Context enrichment that must happen only on
     create (claude's bundle_dir / agent_name / skills, codex's bundle_dir) runs
     in *build_context*; the simpler uniform arms use *resolve_agent_spec* to fill
-    just ``agent_spec``. Context enrichment runs only on creation. Claude reuse
-    checks the live sandbox first, then resolves only the spec if unsandboxed.
-    An ``OmnigentError`` during that reuse lookup preserves the live terminal.
+    just ``agent_spec``. Both run inside the create block, so their work (and
+    error semantics) is skipped when a terminal already exists.
 
     :param harness_name: Harness id, e.g. ``"pi-native"``.
     :param ctx: Launch inputs; the resolved adapter reads the subset it needs.
@@ -11604,13 +11575,13 @@ async def _launch_native_terminal(
     :param pre_launch: Optional async callback ``(has_terminal) -> PreLaunchResult``
         run inside the lock to decide skip / force_recreate / needs_terminal.
     :param resolve_agent_spec: Optional async callback that resolves the session
-        agent spec, invoked inside the create block; the result replaces
+        agent spec, invoked once inside the create block; the result replaces
         ``ctx.agent_spec``. Its exceptions surface as terminal-start errors (a
         resolver that tolerates ``OmnigentError`` must swallow it and return
-        ``None``). Also used for unsandboxed Claude reuse, without enrichment.
+        ``None``). Mutually exclusive with *build_context*.
     :param build_context: Optional async callback that returns the fully enriched
         context, invoked once inside the create block (for arms that resolve more
-        than ``agent_spec``). Takes precedence on creation.
+        than ``agent_spec``). Mutually exclusive with *resolve_agent_spec*.
     :param reraise: When ``True``, a builder failure re-raises after publishing
         the pending-off event instead of publishing a start-error event — used by
         the turn-path opencode cold-boot, which converts failure to an HTTP 503.
@@ -11628,20 +11599,16 @@ async def _launch_native_terminal(
     lock = ensure_locks.setdefault(ctx.session_id, asyncio.Lock())
     async with lock:
         registry = ctx.resource_registry.terminal_registry
-        instance = (
-            registry.get(ctx.session_id, agent.terminal_name, "main")
-            if registry is not None
-            else None
+        has_terminal = (
+            registry is not None
+            and registry.get(ctx.session_id, agent.terminal_name, "main") is not None
         )
-        has_terminal = instance is not None
         decision = await pre_launch(has_terminal) if pre_launch is not None else PreLaunchResult()
         if has_terminal and decision.force_recreate:
             if registry is not None:
                 await registry.cleanup_conversation(ctx.session_id)
             has_terminal = False
         if has_terminal:
-            if harness_name == "claude-native":
-                await _check_claude_terminal_reuse(instance, ctx, resolve_agent_spec)
             return True
         if decision.skip or not decision.needs_terminal:
             return False
@@ -11714,7 +11681,6 @@ async def _ensure_native_terminal(
     *,
     ensure_locks: MutableMapping[str, asyncio.Lock],
     build_context: Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None = None,
-    resolve_agent_spec: Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None = None,
     is_owned: Callable[[SessionResourceRegistry, SessionResourceView], bool] | None = None,
     conflict_message: str | None = None,
     finalize: Callable[[SessionResourceView], JSONResponse] | None = None,
@@ -11746,8 +11712,6 @@ async def _ensure_native_terminal(
     :param build_context: Optional async callback returning the enriched context,
         invoked once inside the create block (claude/codex/pi/opencode/etc. that
         resolve an agent spec). Its exceptions surface as terminal-start errors.
-    :param resolve_agent_spec: Spec-only lookup for unsandboxed Claude reuse.
-        An ``OmnigentError`` logs a warning and preserves the live terminal.
     :param is_owned: Optional predicate ``(registry, existing) -> bool`` deciding
         whether an existing terminal is the runner-owned native TUI. When it
         returns ``False`` the stale terminal is closed and replaced; a
@@ -11774,14 +11738,6 @@ async def _ensure_native_terminal(
     async with lock:
         existing = await ctx.resource_registry.get_terminal_resource(ctx.session_id, terminal_id)
         if existing is not None:
-            if terminal_name == "claude":
-                registry = ctx.resource_registry.terminal_registry
-                instance = (
-                    registry.get(ctx.session_id, terminal_name, "main")
-                    if registry is not None
-                    else None
-                )
-                await _check_claude_terminal_reuse(instance, ctx, resolve_agent_spec)
             if is_owned is None or is_owned(ctx.resource_registry, existing):
                 _logger.info(
                     "%s terminal ensure returning existing resource: session=%s terminal_id=%s",

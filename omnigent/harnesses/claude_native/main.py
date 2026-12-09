@@ -167,6 +167,7 @@ from omnigent.native.native_terminal import (
 )
 from omnigent.native.native_terminal import (
     post_initial_prompt,
+    reject_unsupported_native_os_env,
 )
 from omnigent.native.native_terminal import (
     request_with_429_retry as _request_with_429_retry,
@@ -1853,14 +1854,12 @@ def run_claude_native(
     :param startup_profiler: Optional shared startup profiler from the
         Click command. ``None`` creates one from
         ``OMNIGENT_CLAUDE_STARTUP_PROFILE``.
-    :param os_env: Optional Linux containment policy. Resume and unsupported
-        isolation requests fail before launch rather than running unsandboxed.
+    :param os_env: Explicit OS-environment request. Non-None requests are
+        rejected until native launch isolation is supported.
     :returns: None after the attach session ends.
     :raises click.ClickException: If setup, launch, or attach fails.
     """
-    from omnigent.harnesses.claude_native.sandbox import validate_native_claude_os_env
-
-    validate_native_claude_os_env(os_env, resume=session_id is not None or resume_picker)
+    reject_unsupported_native_os_env(os_env)
     claude_args = _normalize_extra_args(
         extra_args=extra_args, legacy_args=claude_args, legacy_param="claude_args"
     )
@@ -4219,12 +4218,10 @@ def _materialize_claude_agent_spec(tmpdir: Path, *, os_env: OSEnvSpec | None = N
     Write the terminal-first session agent spec used by ``omnigent claude``.
 
     :param tmpdir: Temporary directory for the generated YAML file.
-    :param os_env: Optional Linux containment policy with explicit egress rules.
+    :param os_env: Explicit OS-environment request, currently unsupported.
     :returns: Path to a generated YAML spec.
     """
-    from omnigent.harnesses.claude_native.sandbox import validate_native_claude_os_env
-
-    validate_native_claude_os_env(os_env)
+    reject_unsupported_native_os_env(os_env)
     yaml_path = tmpdir / "claude-native-ui.yaml"
     raw = {
         "name": _AGENT_NAME,
@@ -4265,12 +4262,6 @@ def _materialize_claude_agent_spec(tmpdir: Path, *, os_env: OSEnvSpec | None = N
         # the native CLI already runs unsandboxed on the user's workspace.
         "terminals": native_shell_terminal_spec(),
     }
-    if os_env is not None:
-        from omnigent.inner.os_env_serialization import encode_os_env_spec
-
-        raw["os_env"] = encode_os_env_spec(os_env)
-        for terminal in raw["terminals"].values():
-            terminal["os_env"] = "inherit"
     yaml_path.write_text(yaml.safe_dump(raw, sort_keys=False))
     return yaml_path
 

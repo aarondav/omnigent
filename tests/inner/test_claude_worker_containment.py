@@ -1404,7 +1404,9 @@ async def test_native_terminal_runs_real_cli_with_private_bridge_and_model_broke
     )
     from omnigent.harnesses.claude_native.caller_settings import prepare_claude_caller_settings
     from omnigent.inner.datamodel import TerminalEnvSpec
-    from omnigent.runtime.workflow import claude_terminal_model_access
+    from omnigent.runtime.workflow import (
+        _build_claude_terminal_model_access as claude_terminal_model_access,
+    )
     from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
     from omnigent.terminals.registry import TerminalRegistry
     from tests._helpers.providers import isolate_provider_resolution
