@@ -123,6 +123,7 @@ from omnigent.inner.terminal_lifecycle import (
     TERMINAL_LAUNCH_SESSION_ID_ENV,
 )
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.bridge_paths import readonly_bridge_path
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
@@ -2373,7 +2374,9 @@ def _parent_bridge_dir(bridge_dir: Path) -> Path:
 
 def _bridge_metadata_path(bridge_dir: Path, filename: str) -> Path:
     parent_dir = _parent_bridge_dir(bridge_dir)
-    return (parent_dir if parent_dir.exists() else bridge_dir) / filename
+    if parent_dir.exists():
+        return parent_dir / filename
+    return readonly_bridge_path(bridge_dir, filename)
 
 
 def _read_bridge_metadata(bridge_dir: Path, filename: str) -> _JsonObject:
@@ -2386,7 +2389,7 @@ def _read_bridge_metadata(bridge_dir: Path, filename: str) -> _JsonObject:
 def bridge_metadata_file(bridge_dir: Path, filename: str) -> Iterator[Path]:
     """Keep parent-side routing files outside child grants and under the metadata lock."""
     if not _parent_bridge_dir(bridge_dir).exists():
-        yield bridge_dir / filename
+        yield readonly_bridge_path(bridge_dir, filename)
     else:
         with _bridge_metadata_write_lock(bridge_dir):
             yield _bridge_metadata_path(bridge_dir, filename)
@@ -2399,6 +2402,9 @@ def _publish_bridge_metadata(bridge_dir: Path, filename: str, payload: _JsonObje
         _write_json_file(destination, payload)
         payload = {key: value for key, value in payload.items() if not key.startswith("_parent_")}
     _write_json_file(bridge_dir / filename, payload)
+    readonly_path = readonly_bridge_path(bridge_dir, filename)
+    if readonly_path.parent != bridge_dir:
+        _write_json_file(readonly_path, payload)
 
 
 def read_bridge_id(bridge_dir: Path) -> str | None:
@@ -2457,6 +2463,7 @@ def isolate_permission_hook_config(
                 _TMUX_FILE,
                 _TOOL_RELAY_FILE,
                 _STATE_FILE,
+                _RESUME_COST_BASELINE_FILE,
                 *(path.name for path in bridge_dir.glob("*_forwarder.json")),
             )
         }
@@ -2468,6 +2475,10 @@ def isolate_permission_hook_config(
         _write_json_file(destination, permission_config)
         for filename, payload in snapshots.items():
             _publish_bridge_metadata(bridge_dir, filename, payload)
+        for filename in ("dead_letter.jsonl", "dead_letter.jsonl.1"):
+            source = bridge_dir / filename
+            if source.is_file():
+                source.replace(destination.parent / filename)
         native_bridge_common.write_owner_pid_marker(destination.parent)
         (bridge_dir / _PERMISSION_HOOK_FILE).unlink(missing_ok=True)
         return destination
@@ -2709,7 +2720,7 @@ def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str
     """
     from omnigent.native.tool_observer_hook import relay_curl
 
-    relay_env = shlex.quote(str(bridge_dir / _TOOL_RELAY_ENV_FILE))
+    relay_env = shlex.quote(str(readonly_bridge_path(bridge_dir, _TOOL_RELAY_ENV_FILE)))
     headers = " ".join(f'-H "{header}: ${name}"' for name, header in _TERMINAL_ENV_HEADERS)
     options = f"-sf -w '\\n%{{size_request}}' {headers}"
     return (
@@ -2977,7 +2988,7 @@ def build_hook_settings(
         # replayed into the Python hook, which owns the direct-server
         # path and the phase-aware fail-closed contract — exactly the
         # pre-curl behavior.
-        relay_env_quoted = shlex.quote(str(bridge_dir / _TOOL_RELAY_ENV_FILE))
+        relay_env_quoted = shlex.quote(str(readonly_bridge_path(bridge_dir, _TOOL_RELAY_ENV_FILE)))
         evaluate_policy_python = _python_hook_command(
             [
                 python,
@@ -7480,6 +7491,8 @@ def bridge_dir_from_launch_args(args: Sequence[str]) -> Path | None:
         path = Path(value)
         if path.is_absolute() and path.name == _INVOCATION_SETTINGS_FILE:
             found = path.parent
+            if found.name.endswith("-readonly"):
+                found = found.with_name(found.name.removesuffix("-readonly"))
     return found
 
 
@@ -9009,7 +9022,7 @@ def start_tool_relay(
     # token_urlsafe's alphabet is [A-Za-z0-9_-], safe inside single quotes.
     # Hooks source this file whenever they run, so it is replaced whole.
     _write_private_file(
-        bridge_dir / _TOOL_RELAY_ENV_FILE,
+        readonly_bridge_path(bridge_dir, _TOOL_RELAY_ENV_FILE),
         f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n"
         + f"OMNIGENT_RELAY_SOCKET={shlex.quote(str(socket_path) if socket_path else '')}\n",
     )
@@ -9069,7 +9082,7 @@ def _serve_mcp(bridge_dir: Path) -> None:
     :returns: None when stdin closes.
     """
     os.environ[BRIDGE_DIR_ENV_VAR] = str(bridge_dir)
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    config = _read_bridge_metadata(bridge_dir, _CONFIG_FILE)
     if not isinstance(config, dict):
         raise SystemExit(f"bridge config missing: {bridge_dir / _CONFIG_FILE}")
     token = config.get("token")
@@ -10760,7 +10773,7 @@ def write_resume_cost_baseline(bridge_dir: Path, baseline: ResumeCostBaseline) -
     :raises RuntimeError: When the bridge dir fails its ownership check.
     """
     _write_json_file(
-        bridge_dir / _RESUME_COST_BASELINE_FILE,
+        _bridge_metadata_path(bridge_dir, _RESUME_COST_BASELINE_FILE),
         {
             "claude_session_id": baseline.claude_session_id,
             "cost_usd": baseline.cost_usd,
@@ -10777,7 +10790,7 @@ def clear_resume_cost_baseline(bridge_dir: Path) -> None:
     :raises OSError: When an existing record can't be removed.
     """
     with contextlib.suppress(FileNotFoundError):
-        (bridge_dir / _RESUME_COST_BASELINE_FILE).unlink()
+        _bridge_metadata_path(bridge_dir, _RESUME_COST_BASELINE_FILE).unlink()
 
 
 def read_resume_cost_baseline(bridge_dir: Path) -> ResumeCostBaseline | None:
@@ -10788,7 +10801,7 @@ def read_resume_cost_baseline(bridge_dir: Path) -> ResumeCostBaseline | None:
     :returns: The baseline, or ``None`` when absent or malformed.
     :raises OSError: When an existing record can't be read.
     """
-    payload = _read_json_file(bridge_dir / _RESUME_COST_BASELINE_FILE)
+    payload = _read_json_file(_bridge_metadata_path(bridge_dir, _RESUME_COST_BASELINE_FILE))
     claude_session_id = payload.get("claude_session_id")
     cost_usd = payload.get("cost_usd")
     restored = payload.get("restored")

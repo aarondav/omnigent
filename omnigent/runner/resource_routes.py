@@ -553,6 +553,11 @@ def register_resource_routes(
                 _ensure_ctx,
                 ensure_locks=_ensure_locks,
                 build_context=_ensure_build,
+                resolve_agent_spec=(
+                    (lambda: _resolve_session_agent_spec(session_id))
+                    if terminal_name == "claude"
+                    else None
+                ),
                 is_owned=_ensure_is_owned,
                 conflict_message=_ensure_conflict,
                 finalize=_ensure_finalize,

@@ -140,7 +140,9 @@ def read_relay_policy_config(
     """
     from pathlib import Path
 
-    path = Path(bridge_dir) / _TOOL_RELAY_FILE
+    from omnigent.native.bridge_paths import readonly_bridge_path
+
+    path = readonly_bridge_path(Path(bridge_dir), _TOOL_RELAY_FILE)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):

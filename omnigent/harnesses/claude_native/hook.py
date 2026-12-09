@@ -1026,9 +1026,10 @@ def _main_permission_request(argv: list[str]) -> int:
     if os.environ.get("OMNIGENT_NATIVE_CLAUDE_SANDBOX") == "1":
         from urllib.request import Request
 
+        from omnigent.native.bridge_paths import readonly_bridge_path
         from omnigent.native.relay_transport import open_relay_request
 
-        relay = json.loads((bridge_dir / "tool_relay.json").read_text())
+        relay = json.loads(readonly_bridge_path(bridge_dir, "tool_relay.json").read_text())
         if not relay.get("socket"):
             raise RuntimeError("Sandboxed Claude requires its private relay socket")
         req = Request(

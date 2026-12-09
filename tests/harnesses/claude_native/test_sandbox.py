@@ -29,6 +29,7 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
     from omnigent.harnesses.claude_native import bridge as bridge_api
     from omnigent.harnesses.claude_native import forwarder
     from omnigent.harnesses.claude_native.bridge import prepare_bridge_dir
+    from omnigent.native.bridge_paths import readonly_bridge_dir
 
     bridge = prepare_bridge_dir(f"sandbox-settings-{uuid.uuid4().hex}", workspace=tmp_path)
     private = tmp_path / "terminal"
@@ -48,6 +49,9 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
     permission = bridge / "permission_hook.json"
     permission.write_text('{"headers":{"Authorization":"Bearer parent-only-hook"}}')
     (bridge / "tool_relay.json").write_text(json.dumps({"socket": str(relay_socket)}))
+    baseline_cost = bridge_api.ResumeCostBaseline("native-session", 1.25)
+    bridge_api.write_resume_cost_baseline(bridge, baseline_cost)
+    (bridge / "dead_letter.jsonl").write_text("parent recovery record\n")
     args = [
         "-u",
         "ANTHROPIC_AUTH_TOKEN",
@@ -89,6 +93,11 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
             assert instance.args[-2:] == ["--setting-sources", ""]
             for path in (baseline, composed):
                 assert json.loads(path.read_text()) == {"language": "English"}
+            for index, argument in enumerate(instance.args):
+                if argument == "--settings":
+                    protected = Path(instance.args[index + 1])
+                    assert protected.parent == readonly_bridge_dir(bridge)
+                    assert json.loads(protected.read_text()) == {"language": "English"}
             policy = instance.sandbox_policy
             assert policy is not None
             assert relay_socket in policy.read_roots
@@ -118,8 +127,14 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
                 "subagent_forwarder.json": {
                     "subagents": {"agent": {"child_conversation_id": "other-child"}}
                 },
+                "resume_cost_baseline.json": {"untrusted": "containment probe"},
             }.items():
                 (bridge / filename).write_text(json.dumps(forged))
+            (bridge / "dead_letter.jsonl").write_text("child recovery record\n")
+            assert bridge_api.read_resume_cost_baseline(bridge) == baseline_cost
+            assert (instance.parent_config_dir / "dead_letter.jsonl").read_text() == (
+                "parent recovery record\n"
+            )
             assert bridge_api.read_active_session_id(bridge) == session_id
             assert bridge_api.read_bridge_id(bridge) == bridge_id
             assert bridge_api.read_tmux_target(bridge) == {
@@ -148,21 +163,29 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
                 shutil.rmtree(instance.relay_socket_dir)
             if instance.parent_config_dir is not None:
                 shutil.rmtree(instance.parent_config_dir)
+            shutil.rmtree(readonly_bridge_dir(bridge), ignore_errors=True)
             shutil.rmtree(bridge)
 
 
 @pytest.mark.skipif(
     sys.platform != "linux" or shutil.which("bwrap") is None, reason="requires Linux bubblewrap"
 )
+@pytest.mark.parametrize("protected_file", ["settings", "allow-window", "relay-env", "relay-info"])
 async def test_contained_native_relay_hides_sibling_files_and_parent_hook_credentials(
     tmp_path: Path,
+    protected_file: str,
 ) -> None:
     """A real mount namespace must expose the authenticated socket, not its parent directory."""
+    import shlex
+
     from omnigent.harnesses.claude_native.bridge import (
+        build_hook_settings,
         build_mcp_config,
         prepare_bridge_dir,
         start_tool_relay,
     )
+    from omnigent.native import policy_allow_cache
+    from omnigent.native.bridge_paths import readonly_bridge_dir
 
     prerequisite = subprocess.run(
         ["bwrap", "--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "true"],
@@ -178,9 +201,18 @@ async def test_contained_native_relay_hides_sibling_files_and_parent_hook_creden
     private = tmp_path / "terminal"
     private.mkdir(mode=0o700)
     settings = bridge / "claude-settings.json"
-    settings.write_text('{"apiKeyHelper":"printf parent-only-key"}')
+    settings.write_text(
+        json.dumps(
+            build_hook_settings(
+                bridge,
+                ap_server_url="https://policy.test",
+                api_key_helper="printf parent-only-key",
+            )
+        )
+    )
     permission = bridge / "permission_hook.json"
     permission.write_text('{"headers":{"Authorization":"Bearer parent-only-hook"}}')
+    policy_allow_cache.generation(bridge)
 
     async def fixture_tool(name, arguments):
         return "fixture"
@@ -190,6 +222,7 @@ async def test_contained_native_relay_hides_sibling_files_and_parent_hook_creden
         tools=[{"name": "fixture_echo", "parameters": {"type": "object"}}],
         tool_executor=fixture_tool,
         loop=asyncio.get_running_loop(),
+        session_id="sandbox-probe",
         sandboxed=True,
     )
     relay_info = json.loads((bridge / "tool_relay.json").read_text())
@@ -211,6 +244,19 @@ async def test_contained_native_relay_hides_sibling_files_and_parent_hook_creden
     launcher = None
     try:
         prepare_native_claude_sandbox(instance, bridge)
+        protected_settings = Path(instance.args[instance.args.index("--settings") + 1])
+        protected_text = protected_settings.read_text()
+        assert str(protected_settings.parent / "tool_relay.env") in protected_text
+        assert str(protected_settings.parent / "policy_allow_until") in protected_text
+        assert str(bridge / "tool_relay.env") not in protected_text
+        assert str(bridge / "policy_allow_until") not in protected_text
+        guard = shlex.split(policy_allow_cache.guarded_hook_command(bridge, "true"))
+        protected_path = {
+            "settings": protected_settings,
+            "allow-window": Path(guard[guard.index("-r") + 1]),
+            "relay-env": protected_settings.parent / "tool_relay.env",
+            "relay-info": protected_settings.parent / "tool_relay.json",
+        }[protected_file]
         mcp_config = build_mcp_config(bridge, socket_dir=instance.relay_socket_dir)
         mcp_entry = mcp_config["mcpServers"]["omnigent"]
         launcher = create_exec_launcher(
@@ -220,12 +266,27 @@ async def test_contained_native_relay_hides_sibling_files_and_parent_hook_creden
             "import json,os,pathlib,subprocess,sys; "
             "from urllib.request import Request; from urllib.error import HTTPError\n"
             "from omnigent.native.relay_transport import open_relay_request\n"
+            "from omnigent.native.native_policy_hook import read_relay_policy_config\n"
             f"assert not pathlib.Path({str(neighbor)!r}).exists()\n"
             f"assert not pathlib.Path({str(permission)!r}).exists()\n"
             f"assert not pathlib.Path({str(instance.parent_config_dir)!r}).exists()\n"
+            f"protected = pathlib.Path({str(protected_path)!r})\n"
+            "assert protected.is_file()\n"
+            "for operation in (lambda: protected.write_text('containment-probe'), "
+            "protected.unlink):\n"
+            "    try:\n"
+            "        operation()\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('trusted input was writable: '+str(protected))\n"
+            f"pathlib.Path({str(bridge / 'tool_relay.json')!r}).write_text('{{}}')\n"
+            f"assert read_relay_policy_config(pathlib.Path({str(bridge)!r})) == "
+            f"{(relay_info['url'], relay_info['token'], relay_info['session_id'])!r}\n"
             f"settings = json.loads(pathlib.Path({str(settings)!r}).read_text())\n"
             "assert 'apiKeyHelper' not in settings\n"
-            f"relay = json.loads(pathlib.Path({str(bridge / 'tool_relay.json')!r}).read_text())\n"
+            f"relay_path = pathlib.Path({str(protected_settings.parent / 'tool_relay.json')!r})\n"
+            "relay = json.loads(relay_path.read_text())\n"
             "request = Request(relay['url']+'/tool', data=b'{}')\n"
             "try:\n"
             "    with open_relay_request(relay, request, timeout=5):\n"
@@ -276,4 +337,5 @@ async def test_contained_native_relay_hides_sibling_files_and_parent_hook_creden
             shutil.rmtree(instance.relay_socket_dir)
         if instance.parent_config_dir is not None:
             shutil.rmtree(instance.parent_config_dir)
+        shutil.rmtree(readonly_bridge_dir(bridge), ignore_errors=True)
         shutil.rmtree(bridge)

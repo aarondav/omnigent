@@ -33,6 +33,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from omnigent.native.bridge_paths import readonly_bridge_path
+
 try:
     import fcntl
 except ImportError:  # Windows: _locked uses filelock instead.
@@ -237,8 +239,8 @@ def guarded_hook_command(bridge_dir: Path, command: str) -> str:
         evaluate-policy --bridge-dir /tmp/b"``.
     :returns: The wrapped command, a multi-line shell script.
     """
-    cache_path = shlex.quote(str(bridge_dir / _CACHE_FILENAME))
-    revoked_path = shlex.quote(str(bridge_dir / _REVOKED_FILENAME))
+    cache_path = shlex.quote(str(readonly_bridge_path(bridge_dir, _CACHE_FILENAME)))
+    revoked_path = shlex.quote(str(readonly_bridge_path(bridge_dir, _REVOKED_FILENAME)))
     return (
         _GUARD_SCRIPT.replace("@CACHE@", cache_path)
         .replace("@REVOKED@", revoked_path)
@@ -257,21 +259,21 @@ def _reset_generation(bridge_dir: Path, *, mutation_delta: int) -> None:
         _logger.warning("Could not invalidate the policy allow cache", exc_info=True)
         # The lock holder may still write a window; the marker outlives that.
         try:
-            (bridge_dir / _REVOKED_FILENAME).touch()
+            readonly_bridge_path(bridge_dir, _REVOKED_FILENAME).touch()
         except OSError:
             with contextlib.suppress(OSError):
-                (bridge_dir / _CACHE_FILENAME).unlink()
+                readonly_bridge_path(bridge_dir, _CACHE_FILENAME).unlink()
 
 
 def _revoked(bridge_dir: Path) -> bool:
     """Return whether a failed invalidation has revoked the current window."""
-    return (bridge_dir / _REVOKED_FILENAME).exists()
+    return readonly_bridge_path(bridge_dir, _REVOKED_FILENAME).exists()
 
 
 def _clear_revocation(bridge_dir: Path) -> None:
     """Drop the revocation once a new generation is written under the lock."""
     with contextlib.suppress(FileNotFoundError):
-        (bridge_dir / _REVOKED_FILENAME).unlink()
+        readonly_bridge_path(bridge_dir, _REVOKED_FILENAME).unlink()
 
 
 def _new_generation() -> str:
@@ -293,7 +295,7 @@ def _locked(bridge_dir: Path) -> Iterator[None]:
     if not bridge_dir.is_dir():
         # Creating the lock file would recreate a bridge directory that cleanup removed.
         raise FileNotFoundError(bridge_dir)
-    path = bridge_dir / _LOCK_FILENAME
+    path = readonly_bridge_path(bridge_dir, _LOCK_FILENAME)
     if fcntl is None:
         from filelock import FileLock
 
@@ -325,7 +327,7 @@ def _locked(bridge_dir: Path) -> Iterator[None]:
 def _read_state(bridge_dir: Path) -> tuple[int, str | None, int]:
     """Return ``(expiry, generation, mutations)``; ``(0, None, 0)`` if unreadable."""
     try:
-        text = (bridge_dir / _CACHE_FILENAME).read_text(encoding="utf-8")
+        text = readonly_bridge_path(bridge_dir, _CACHE_FILENAME).read_text(encoding="utf-8")
         expiry, current, mutations = text.split()
         return int(expiry), current, int(mutations)
     except (OSError, ValueError):
@@ -334,7 +336,7 @@ def _read_state(bridge_dir: Path) -> tuple[int, str | None, int]:
 
 def _write_state(bridge_dir: Path, expiry: int, current: str, mutations: int) -> None:
     """Replace the cache file atomically so the shell guard never reads a partial line."""
-    path = bridge_dir / _CACHE_FILENAME
+    path = readonly_bridge_path(bridge_dir, _CACHE_FILENAME)
     tmp_path = path.with_name(f".{_CACHE_FILENAME}.{os.getpid()}.tmp")
     tmp_path.write_text(f"{expiry} {current} {mutations}\n", encoding="utf-8")
     os.replace(tmp_path, path)

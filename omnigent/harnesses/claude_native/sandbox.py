@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -41,12 +42,15 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
     from omnigent.harnesses.claude_native.bridge import (
         _INVOCATION_SETTINGS_FILE,
         MANAGED_MCP_RELAY_SOCKET_DIR_ENV,
+        _ensure_secure_dir,
         build_mcp_config,
         isolate_permission_hook_config,
         prepare_relay_socket_dir,
     )
     from omnigent.host.harness_startup import env_wrapper_launch
     from omnigent.inner.sandbox import with_additional_read_roots, with_additional_write_roots
+    from omnigent.native import native_bridge_common, policy_allow_cache
+    from omnigent.native.bridge_paths import readonly_bridge_dir
 
     policy = instance.sandbox_policy
     if policy is None or not policy.active:
@@ -58,6 +62,12 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
         for argument in instance.args
     ):
         raise ValueError("Sandboxed Claude requires a fresh native session")
+    readonly_dir = readonly_bridge_dir(bridge_dir)
+    if any(
+        readonly_dir.is_relative_to(root.resolve()) or root.resolve().is_relative_to(readonly_dir)
+        for root in [*policy.write_roots, *policy.write_files]
+    ):
+        raise ValueError("Claude native trusted inputs overlap a sandbox write grant")
     relay = json.loads((bridge_dir / "tool_relay.json").read_text())
     socket_path = relay.get("socket")
     if not isinstance(socket_path, str) or not Path(socket_path).is_socket():
@@ -76,20 +86,25 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
     socket_dir = prepare_relay_socket_dir()
     instance.relay_socket_dir = socket_dir
     instance.env[MANAGED_MCP_RELAY_SOCKET_DIR_ENV] = str(socket_dir)
-    settings_paths = {bridge_dir / _INVOCATION_SETTINGS_FILE}
+    baseline = (bridge_dir / _INVOCATION_SETTINGS_FILE).resolve()
+    settings_paths = {baseline}
+    settings_arguments: dict[int, tuple[Path, str]] = {}
     options_end = instance.args.index("--") if "--" in instance.args else len(instance.args)
-    for index, argument in enumerate(instance.args[: options_end - 1]):
-        if argument == "--settings":
-            path = Path(instance.args[index + 1])
+    for index, argument in enumerate(instance.args[:options_end]):
+        if argument == "--settings" or argument.startswith("--settings="):
+            value_index = index + 1 if argument == "--settings" else index
+            prefix = "" if argument == "--settings" else "--settings="
+            path = Path(instance.args[value_index].removeprefix(prefix))
             if not path.is_absolute():
                 raise ValueError("Sandboxed Claude settings must be a sanitized private copy")
-            settings_paths.add(path)
+            settings_paths.add(path.resolve())
+            settings_arguments[value_index] = (path.resolve(), prefix)
         elif argument == "--mcp-config":
             instance.args[index + 1] = json.dumps(
                 build_mcp_config(bridge_dir, socket_dir=socket_dir)
             )
-    for path in settings_paths:
-        path = path.resolve()
+    sanitized: dict[Path, str] = {}
+    for path in sorted(settings_paths):
         if not (
             path.is_relative_to(bridge_dir.resolve())
             or path.is_relative_to(instance.private_dir.resolve())
@@ -99,13 +114,47 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
         settings.pop("apiKeyHelper", None)
         settings.pop("env", None)
         path.write_text(json.dumps(settings))
-    instance.args[options_end:options_end] = ["--setting-sources", ""]
+        sanitized[path] = json.dumps(settings)
     permission_config = isolate_permission_hook_config(
         bridge_dir, notification_socket_dir=socket_dir
     )
     instance.parent_config_dir = permission_config.parent
+    _ensure_secure_dir(readonly_dir)
+    for filename in (
+        "bridge.json",
+        "tool_relay.json",
+        "tool_relay.env",
+        "state.json",
+        "tmux.json",
+    ):
+        source = bridge_dir / filename
+        if source.is_file():
+            shutil.copyfile(source, readonly_dir / filename)
+    policy_allow_cache.invalidate(bridge_dir)
+    protected_settings: dict[Path, Path] = {}
+    for index, (path, serialized) in enumerate(sanitized.items()):
+        destination = readonly_dir / (
+            _INVOCATION_SETTINGS_FILE if path == baseline else f"caller-settings-{index}.json"
+        )
+        for filename in (
+            "tool_relay.env",
+            "tool_relay.json",
+            "policy_allow_until",
+            "policy_allow_until.revoked",
+        ):
+            serialized = serialized.replace(
+                json.dumps(str(bridge_dir / filename))[1:-1],
+                json.dumps(str(readonly_dir / filename))[1:-1],
+            )
+        destination.write_text(serialized)
+        protected_settings[path] = destination
+    for index, (path, prefix) in settings_arguments.items():
+        instance.args[index] = prefix + str(protected_settings[path])
+    instance.args[options_end:options_end] = ["--setting-sources", ""]
+    native_bridge_common.write_owner_pid_marker(readonly_dir)
     policy = with_additional_read_roots(
-        policy, [Path(socket_path), Path(sys.prefix), Path(__file__).resolve().parents[2]]
+        policy,
+        [readonly_dir, Path(socket_path), Path(sys.prefix), Path(__file__).resolve().parents[2]],
     )
     policy = with_additional_write_roots(policy, [bridge_dir, socket_dir])
     instance.sandbox_policy = replace(

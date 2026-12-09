@@ -36,6 +36,7 @@ from omnigent.harnesses.claude_native.bridge import (
     PaneSignals,
     ResumeCostBaseline,
     TranscriptReadResult,
+    _bridge_metadata_path,
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
@@ -2554,7 +2555,7 @@ async def _forward_one_subagent(
                 },
             )
             append_dead_letter(
-                bridge_dir,
+                _bridge_metadata_path(bridge_dir, "dead_letter.jsonl").parent,
                 session_id=entry.child_conversation_id,
                 event_type="external_conversation_item",
                 payload={
@@ -2676,7 +2677,7 @@ async def _forward_one_subagent(
                         },
                     )
                     append_dead_letter(
-                        bridge_dir,
+                        _bridge_metadata_path(bridge_dir, "dead_letter.jsonl").parent,
                         session_id=entry.child_conversation_id,
                         event_type="external_conversation_item",
                         payload={
@@ -3192,7 +3193,7 @@ async def _forward_available_subagents(
                         _http_status_for_log(exc),
                     )
                     append_dead_letter(
-                        bridge_dir,
+                        _bridge_metadata_path(bridge_dir, "dead_letter.jsonl").parent,
                         session_id=immediate_parent_session_id,
                         event_type="external_subagent_start",
                         payload={
@@ -5839,7 +5840,7 @@ async def _forward_available_items(
                 )
                 # Dead-letter the dropped item for recovery (#1120; replay #1579).
                 append_dead_letter(
-                    bridge_dir,
+                    _bridge_metadata_path(bridge_dir, "dead_letter.jsonl").parent,
                     session_id=session_id,
                     event_type="external_conversation_item",
                     payload={
