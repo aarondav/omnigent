@@ -60,9 +60,11 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
         prepare_relay_socket_dir,
     )
     from omnigent.host.harness_startup import env_wrapper_launch
+    from omnigent.inner.claude_model_access import _validate_claude_managed_config
     from omnigent.inner.sandbox import with_additional_read_roots, with_additional_write_roots
     from omnigent.native import native_bridge_common, policy_allow_cache
     from omnigent.native.bridge_paths import readonly_bridge_dir
+    from omnigent.onboarding.ambient import claude_code_managed_mcp_paths
 
     policy = instance.sandbox_policy
     if policy is None or not policy.active:
@@ -74,6 +76,15 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
         for argument in instance.args
     ):
         raise ValueError("Sandboxed Claude requires a fresh native session")
+    _validate_claude_managed_config(
+        list(
+            dict.fromkeys(
+                path.parent for path in claude_code_managed_mcp_paths() if path.parent.is_dir()
+            )
+        ),
+        instance.model_access.source_env_names,
+        reject_own_sandbox=True,
+    )
     readonly_dir = readonly_bridge_dir(bridge_dir)
     if any(
         readonly_dir.is_relative_to(root.resolve()) or root.resolve().is_relative_to(readonly_dir)
@@ -125,6 +136,8 @@ def prepare_native_claude_sandbox(instance: TerminalInstance, bridge_dir: Path) 
         settings = json.loads(path.read_text())
         settings.pop("apiKeyHelper", None)
         settings.pop("env", None)
+        # The outer sandbox contains the whole agent; Claude must not nest its own.
+        settings.setdefault("sandbox", {})["enabled"] = False
         path.write_text(json.dumps(settings))
         sanitized[path] = json.dumps(settings)
     permission_config = isolate_permission_hook_config(

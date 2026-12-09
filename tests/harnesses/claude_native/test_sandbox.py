@@ -21,9 +21,12 @@ from omnigent.inner.terminal import TerminalInstance
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native containment is Linux-only")
-@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    "scenario",
+    ["fresh", "user-sandbox", "resume", "managed-settings.json", "managed-settings.d/policy.json"],
+)
 def test_private_native_preparation_sanitizes_every_settings_copy(
-    tmp_path: Path, resume: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     """A baseline settings copy or a directory-wide socket grant would leak parent authority."""
     from omnigent.harnesses.claude_native import bridge as bridge_api
@@ -31,6 +34,18 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
     from omnigent.harnesses.claude_native.bridge import prepare_bridge_dir
     from omnigent.native.bridge_paths import readonly_bridge_dir
 
+    # Guard settings precedence across private copies without mutating managed policy.
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed / "managed-settings.json",),
+    )
+    managed_file = managed / scenario if scenario.startswith("managed-settings") else None
+    if managed_file is not None:
+        managed_file.parent.mkdir(exist_ok=True)
+        managed_file.write_text('{"sandbox":{"enabled":true}}')
+    resume = scenario == "resume"
     bridge = prepare_bridge_dir(f"sandbox-settings-{uuid.uuid4().hex}", workspace=tmp_path)
     private = tmp_path / "terminal"
     private.mkdir(mode=0o700)
@@ -44,6 +59,11 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
         "env": {"SECRET": "parent-only-env"},
         "language": "English",
     }
+    if scenario == "user-sandbox":
+        payload["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": False}
+    expected = {"language": "English", "sandbox": {"enabled": False}}
+    if scenario == "user-sandbox":
+        expected["sandbox"]["autoAllowBashIfSandboxed"] = False
     for path in (baseline, composed):
         path.write_text(json.dumps(payload))
     permission = bridge / "permission_hook.json"
@@ -72,18 +92,25 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
         args=args,
         private_dir=private,
         socket_path=private / "tmux.sock",
-        sandbox_policy=SandboxPolicy("linux_bwrap", True, [], [tmp_path], [], False),
+        sandbox_policy=SandboxPolicy("linux_bwrap", True, [managed], [tmp_path], [], False),
         model_access=ClaudeModelAccess(
             "https://model.test", "x-api-key", lambda: "parent-only-key"
         ),
     )
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(relay_socket))
-        if resume:
-            with pytest.raises(ValueError, match="fresh native session"):
+        if resume or managed_file is not None:
+            message = (
+                "fresh native session"
+                if resume
+                else "own sandbox is turned on by managed settings"
+            )
+            with pytest.raises(ValueError, match=message):
                 prepare_native_claude_sandbox(instance, bridge)
             assert instance.command == "env"
             assert instance.relay_socket_dir is None
+            if managed_file is not None:
+                assert managed_file.read_text() == '{"sandbox":{"enabled":true}}'
             shutil.rmtree(bridge)
             return
         try:
@@ -92,12 +119,12 @@ def test_private_native_preparation_sanitizes_every_settings_copy(
             assert "-u" not in instance.args
             assert instance.args[-2:] == ["--setting-sources", ""]
             for path in (baseline, composed):
-                assert json.loads(path.read_text()) == {"language": "English"}
+                assert json.loads(path.read_text()) == expected
             for index, argument in enumerate(instance.args):
                 if argument == "--settings":
                     protected = Path(instance.args[index + 1])
                     assert protected.parent == readonly_bridge_dir(bridge)
-                    assert json.loads(protected.read_text()) == {"language": "English"}
+                    assert json.loads(protected.read_text()) == expected
             policy = instance.sandbox_policy
             assert policy is not None
             assert relay_socket in policy.read_roots

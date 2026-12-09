@@ -147,7 +147,10 @@ def _managed_config_object_validator(
 
 
 def _validate_claude_managed_config(
-    managed_config_dirs: Sequence[Path], forbidden_env_names: Collection[str]
+    managed_config_dirs: Sequence[Path],
+    forbidden_env_names: Collection[str],
+    *,
+    reject_own_sandbox: bool = False,
 ) -> None:
     """Reject managed credentials before any contained Claude process starts."""
     validate_object = _managed_config_object_validator(forbidden_env_names)
@@ -177,6 +180,12 @@ def _validate_claude_managed_config(
                     "managed Claude configuration is unreadable, invalid, or contains "
                     "unsupported credentials"
                 ) from None
+            sandbox = payload.get("sandbox")
+            if reject_own_sandbox and isinstance(sandbox, dict) and sandbox.get("enabled") is True:
+                raise ValueError(
+                    "Claude Code's own sandbox is turned on by managed settings, "
+                    "and it can't run inside the Omnigent sandbox."
+                )
 
 
 def _claude_managed_preferences_paths() -> tuple[Path, ...]:
