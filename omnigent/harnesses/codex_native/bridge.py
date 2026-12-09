@@ -1129,6 +1129,14 @@ def write_bridge_state(bridge_dir: Path, state: CodexNativeBridgeState) -> None:
                 ),
             )
         _write_bridge_state_unlocked(bridge_dir, state)
+        from omnigent.native.bridge_paths import readonly_bridge_dir
+
+        readonly = readonly_bridge_dir(bridge_dir)
+        if readonly.is_dir():
+            from omnigent.harnesses.claude_native.bridge import write_active_session_id
+
+            write_active_session_id(bridge_dir, state.session_id)
+            _write_bridge_state_unlocked(readonly, state)
     # A new or rotated session's policies were never checked.
     policy_allow_cache.invalidate(bridge_dir)
 

@@ -25,6 +25,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_policy_hook_config,
 )
 from omnigent.native.native_policy_hook import (
+    _UnixPolicyOptions,
     evaluation_response_to_hook_output,
     fail_ask_hook_output,
     hook_payload_to_evaluation_request,
@@ -178,6 +179,18 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         url = f"{ap_server_url.rstrip('/')}/v1/sessions/{session_component}/policies/evaluate"
         reauth = policy_hook_reauth(ap_server_url, headers)
 
+    from omnigent.native.bridge_paths import readonly_bridge_path
+
+    relay_path = readonly_bridge_path(bridge_dir, "tool_relay.json")
+    relay_payload = (
+        json.loads(relay_path.read_text())
+        if relay and bridge_dir.name.endswith("-readonly")
+        else {}
+    )
+    unix_socket = relay_payload.get("socket")
+    unix_options: _UnixPolicyOptions = (
+        {"unix_socket": unix_socket} if isinstance(unix_socket, str) else {}
+    )
     requested_at = time.time()
     resp, api_error = post_evaluate_with_retry(
         url,
@@ -186,6 +199,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         _EVALUATE_POLICY_TIMEOUT_S,
         "codex evaluate-policy hook",
         reauth=reauth,
+        **unix_options,
     )
     if resp is None:
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))

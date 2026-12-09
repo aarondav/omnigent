@@ -592,6 +592,18 @@ class BwrapSandboxBackend(SandboxBackend):
                 continue
             bwrap_args += ["--bind-try", str(root), str(root)]
 
+        if policy.native_control_socket_dir is not None:
+            source = policy.native_control_socket_dir
+            info = source.lstat()
+            if (
+                source not in policy.write_roots
+                or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+            ):
+                raise ValueError("native control sockets require a private granted directory")
+            bwrap_args += ["--bind", str(source), f"/tmp/codex-daemon-{os.getuid()}"]
+
         # Per-file write grants. ``--bind-try`` with a file source
         # creates a file-to-file bind mount; the parent dir must
         # already exist inside the sandbox view (typically because the

@@ -454,6 +454,7 @@ class SandboxPolicy:
     env_passthrough: list[str] | None = None
     spawn_env_allowlist: list[str] | None = None
     bind_host_proc: bool | None = None
+    native_control_socket_dir: Path | None = None
     egress_relay_port: int | None = None
     egress_socket_path: str | None = None
     git_ssh_socket_path: str | None = None
@@ -527,6 +528,8 @@ class SandboxPolicy:
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
         }
+        if self.native_control_socket_dir is not None:
+            result["native_control_socket_dir"] = str(self.native_control_socket_dir)
         return result
 
     @classmethod
@@ -627,6 +630,11 @@ class SandboxPolicy:
             env_passthrough=env_passthrough,
             spawn_env_allowlist=spawn_env_allowlist,
             bind_host_proc=bind_host_proc,
+            native_control_socket_dir=(
+                Path(data["native_control_socket_dir"])
+                if isinstance(data.get("native_control_socket_dir"), str)
+                else None
+            ),
             egress_relay_port=egress_relay_port,
             egress_socket_path=egress_socket_path,
             git_ssh_socket_path=git_ssh_socket_path,
@@ -1403,6 +1411,7 @@ def _clone_policy_with(
             list(policy.spawn_env_allowlist) if policy.spawn_env_allowlist is not None else None
         ),
         bind_host_proc=policy.bind_host_proc,
+        native_control_socket_dir=policy.native_control_socket_dir,
         egress_relay_port=policy.egress_relay_port,
         egress_socket_path=policy.egress_socket_path,
         git_ssh_socket_path=policy.git_ssh_socket_path,

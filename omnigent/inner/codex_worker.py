@@ -131,6 +131,7 @@ def prepare_codex_worker(
     spawn_env_names: Sequence[str],
     signer_readiness: SignerReadiness | None = None,
     worker_env: MutableMapping[str, str] | None = None,
+    control_socket_dir: Path | None = None,
 ) -> CodexWorkerLaunch:
     """Prepare a contained worker or propagate the containment failure."""
     brokered_gateway = worker_env is not None and worker_env.get(BROKERED_CODEX_ENV) == "1"
@@ -314,6 +315,8 @@ def prepare_codex_worker(
                 policy,
                 list(staged_env) if staged_env is not None else spawn_env_names,
             )
+            if control_socket_dir is not None:
+                policy = replace(policy, native_control_socket_dir=control_socket_dir)
             launcher = Path(create_exec_launcher(codex_path, policy, cwd=str(cwd)))
 
         if staged_env is not None and worker_env is not None:

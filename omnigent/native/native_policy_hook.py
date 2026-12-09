@@ -673,6 +673,18 @@ def policy_hook_deadline(hook_timeout_s: float, started_at: float | str | None =
     return time.monotonic() + max(0.0, remaining)
 
 
+class _UnixPolicyOptions(TypedDict, total=False):
+    unix_socket: str
+
+
+class _SyncClientTransport(TypedDict, total=False):
+    transport: httpx.HTTPTransport
+
+
+class _AsyncClientTransport(TypedDict, total=False):
+    transport: httpx.AsyncHTTPTransport
+
+
 def _post_evaluate_request(
     url: str,
     headers: dict[str, str],
@@ -680,16 +692,31 @@ def _post_evaluate_request(
     timeout: httpx.Timeout,
     trust_env: bool,
     absolute_deadline: float | None,
+    unix_socket: str | None = None,
 ) -> httpx.Response:
     """Close the request and its body stream when the harness deadline expires."""
     if absolute_deadline is None:
-        with httpx.Client(headers=headers, timeout=timeout, trust_env=trust_env) as client:
+        options: _SyncClientTransport = (
+            {"transport": httpx.HTTPTransport(uds=unix_socket)} if unix_socket else {}
+        )
+        with httpx.Client(
+            headers=headers,
+            timeout=timeout,
+            trust_env=trust_env,
+            **options,
+        ) as client:
             return client.post(url, json=request_body)
 
     async def post_before_deadline() -> httpx.Response:
         with anyio.fail_after(max(0.0, absolute_deadline - time.monotonic())):
+            options: _AsyncClientTransport = (
+                {"transport": httpx.AsyncHTTPTransport(uds=unix_socket)} if unix_socket else {}
+            )
             async with httpx.AsyncClient(
-                headers=headers, timeout=timeout, trust_env=trust_env
+                headers=headers,
+                timeout=timeout,
+                trust_env=trust_env,
+                **options,
             ) as client:
                 return await client.post(url, json=request_body)
 
@@ -731,6 +758,7 @@ def post_evaluate_with_retry(
     hook_label: str,
     reauth: Callable[[], dict[str, str] | None] | None = None,
     absolute_deadline: float | None = None,
+    unix_socket: str | None = None,
 ) -> tuple[httpx.Response, None] | tuple[None, str]:
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
@@ -819,8 +847,15 @@ def post_evaluate_with_retry(
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
+            unix_options: _UnixPolicyOptions = {"unix_socket": unix_socket} if unix_socket else {}
             resp = _post_evaluate_request(
-                url, headers, request_body, timeout, trust_env, absolute_deadline
+                url,
+                headers,
+                request_body,
+                timeout,
+                trust_env,
+                absolute_deadline,
+                **unix_options,
             )
             if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
                 return None, "hook deadline exhausted"
