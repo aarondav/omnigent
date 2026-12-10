@@ -124,15 +124,24 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     bridge_dir = Path(args.bridge_dir)
     from omnigent.native import policy_allow_cache
 
+    hook_event = payload.get("hook_event_name", "")
+
+    def _fail_closed(detail: str | None = None) -> int:
+        out = fail_ask_hook_output(hook_event, detail)
+        if out is not None:
+            sys.stdout.write(json.dumps(out))
+        return 0
+
     # Read before the session identity: a session switch picks a new
     # generation, so an answer for the previous session opens no window.
     cache_generation = policy_allow_cache.generation(bridge_dir)
     state = read_bridge_state(bridge_dir)
     if state is None:
+        if bridge_dir.name.endswith("-readonly"):
+            return _fail_closed("Contained Codex policy state is missing")
         return 0
     session_id = state.session_id
 
-    hook_event = payload.get("hook_event_name", "")
     eval_request = hook_payload_to_evaluation_request(hook_event, payload)
     if eval_request is None:
         # Unrecognized hook event or an mcp__omnigent__* tool (relay-enforced).
@@ -147,12 +156,6 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     if model:
         context["model"] = model
 
-    def _fail_closed(detail: str | None = None) -> int:
-        out = fail_ask_hook_output(hook_event, detail)
-        if out is not None:
-            sys.stdout.write(json.dumps(out))
-        return 0
-
     # Prefer the relay (non-expiring local token); fall back to direct server
     # call when the relay isn't up yet (first-call race) or not configured.
     relay = read_relay_policy_config(bridge_dir)
@@ -165,6 +168,8 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         }
         reauth = None
     else:
+        if bridge_dir.name.endswith("-readonly"):
+            return _fail_closed("Contained Codex policy relay is missing")
         config = read_policy_hook_config(bridge_dir)
         if config is None:
             return 0

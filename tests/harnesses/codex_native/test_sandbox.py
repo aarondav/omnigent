@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tomllib
@@ -15,6 +17,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.harnesses.codex_native.app_server import _contained_socket_checks
 from omnigent.harnesses.codex_native.bridge import bridge_root
 from omnigent.harnesses.codex_native.sandbox import _build_sandboxed_codex_native_server
 from omnigent.inner.codex_worker import CODEX_GATEWAY_TOKEN_ENV
@@ -165,6 +168,9 @@ assert config["sandbox_mode"] == "danger-full-access"
 assert config["default_permissions"] == ":danger-full-access"
 assert "ambient-secret" not in json.dumps(dict(os.environ))
 assert not pathlib.Path(SOURCE).exists()
+try: (pathlib.Path(SOURCE).parent / "model-token").read_text()
+except OSError: pass
+else: raise AssertionError("parent-only model token is readable")
 for name in ("config.toml", "hooks.json"):
     try:
         with (home / name).open("a") as stream: stream.write("tampered")
@@ -175,12 +181,12 @@ if "--remote" in sys.argv:
     print("contained-tui")
     sys.exit(0)
 socket = sys.argv[sys.argv.index("--listen") + 1].removeprefix("unix://")
-if ALIAS:
-    requested = pathlib.Path(socket)
-    socket = f"/tmp/codex-daemon-{os.getuid()}/control.sock"
-    requested.symlink_to(socket)
 count = pathlib.Path(os.environ["HOME"]) / "starts"
 count.write_text(count.read_text() + "x" if count.exists() else "x")
+if ALIAS:
+    requested = pathlib.Path(socket)
+    socket = f"/tmp/codex-daemon-{os.getuid()}/control-{len(count.read_text())}.sock"
+    requested.symlink_to(socket)
 async def handle(ws):
     async for raw in ws:
         message = json.loads(raw)
@@ -208,6 +214,7 @@ async def handle(ws):
         else: result = {}
         await ws.send(json.dumps({"id":message["id"], "result":result}))
 async def main():
+    if ALIAS: await asyncio.sleep(0.2)
     async with unix_serve(handle, socket): await asyncio.Future()
 asyncio.run(main())
 """
@@ -229,11 +236,15 @@ asyncio.run(main())
             **inputs, tool_executor=_fixture_tool, policy_client=policy_client
         )
         try:
+            if alias:
+                stale = server._daemon_dir / "stale.sock"
+                stale.symlink_to(inputs["source_home"] / "host.sock")
+                server.socket_path.symlink_to(f"/tmp/codex-daemon-{os.getuid()}/stale.sock")
             await server.start()
             assert not server.socket_path.is_symlink()
             assert server.socket_path.is_socket()
             if alias:
-                assert server.socket_path.name == "control.sock"
+                assert server.socket_path.name.startswith("control-")
                 assert f"unix://{server.socket_path}" in server.terminal_argv
             assert (server._runtime / "starts").read_text() == "xx"
             client = await server._wait_until_ready()
@@ -257,6 +268,7 @@ asyncio.run(main())
             await server.close()
         assert server._worker is None
         assert server._relay is None
+        assert server._check_socket not in _contained_socket_checks.values()
 
 
 @pytest.mark.skipif(
@@ -283,4 +295,72 @@ async def test_installed_codex_initializes_with_readonly_config(native_inputs):
             finally:
                 await client.close()
         finally:
+            await server.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("bwrap") is None,
+    reason="requires Linux peer credentials and bubblewrap",
+)
+@pytest.mark.parametrize("attack", ["substitution", "final-symlink", "pid", "uid"])
+async def test_control_socket_rejects_substitution_and_wrong_peer(
+    native_inputs, monkeypatch, attack
+):
+    # Real UNIX sockets and subprocess credentials guard the host connection boundary.
+    inputs, _ = native_inputs
+    async with httpx.AsyncClient() as policy_client:
+        server = _build_sandboxed_codex_native_server(
+            **inputs, tool_executor=_fixture_tool, policy_client=policy_client
+        )
+        path = server.socket_path
+        owner = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import socket,sys,time; s=socket.socket(socket.AF_UNIX); "
+            "s.bind(sys.argv[1]); s.listen(); print('ready',flush=True); time.sleep(30)",
+            str(path),
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert owner.stdout is not None
+            assert await owner.stdout.readline() == b"ready\n"
+            server.proc = owner
+            info = path.lstat()
+            server._socket_inode = (info.st_dev, info.st_ino)
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.connect(str(path))
+                server._check_socket(connection)
+                if attack in {"substitution", "final-symlink"}:
+                    moved = path.with_suffix(".original")
+                    path.rename(moved)
+                    if attack == "final-symlink":
+                        path.symlink_to(moved)
+                    else:
+                        with socket.socket(socket.AF_UNIX) as replacement:
+                            replacement.bind(str(path))
+                    with pytest.raises(ValueError, match="socket was substituted"):
+                        server._check_socket(connection)
+                else:
+                    original = socket.socket.getsockopt
+
+                    def credentials(sock, level, option, *args):
+                        result = original(sock, level, option, *args)
+                        if (level, option) == (socket.SOL_SOCKET, socket.SO_PEERCRED):
+                            pid, uid, gid = struct.unpack("3i", result)
+                            return struct.pack(
+                                "3i",
+                                os.getpid() if attack == "pid" else pid,
+                                uid + 1 if attack == "uid" else uid,
+                                gid,
+                            )
+                        return result
+
+                    monkeypatch.setattr(socket.socket, "getsockopt", credentials)
+                    server._peer = None
+                    with pytest.raises(ValueError, match=r"socket.*peer"):
+                        server._check_socket(connection)
+        finally:
+            owner.terminate()
+            await owner.wait()
+            server.proc = None
             await server.close()

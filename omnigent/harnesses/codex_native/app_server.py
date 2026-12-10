@@ -28,7 +28,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypedDict, cast
 
 import tomlkit
 import websockets
@@ -1313,6 +1313,18 @@ def is_unreadable_thread_error(exc: BaseException) -> bool:
     return False
 
 
+class _ContainedSocketError(ValueError):
+    pass
+
+
+class _UnixConnectOptions(TypedDict, total=False):
+    path: str
+    sock: socket.socket
+
+
+_contained_socket_checks: dict[Path, Callable[[socket.socket | None], None]] = {}
+
+
 class CodexAppServerClient:
     """JSON-RPC client for a Codex app-server.
 
@@ -1361,8 +1373,27 @@ class CodexAppServerClient:
                 ping_interval=_APP_SERVER_PING_INTERVAL_SECONDS,
             )
         else:
+            check = _contained_socket_checks.get(self._socket_path) if self._socket_path else None
+            connection = None
+            if check is not None:
+                connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    check(None)
+                    connection.setblocking(False)
+                    await asyncio.get_running_loop().sock_connect(
+                        connection, str(self._socket_path)
+                    )
+                    check(connection)
+                except BaseException:
+                    connection.close()
+                    raise
+            options: _UnixConnectOptions = (
+                {"sock": connection}
+                if connection is not None
+                else {"path": str(self._socket_path)}
+            )
             self._ws = await websockets.unix_connect(
-                path=str(self._socket_path),
+                **options,
                 uri=_UDS_WEBSOCKET_HANDSHAKE_URI,
                 max_size=_MAX_WEBSOCKET_MESSAGE_SIZE_BYTES,
                 compression=None,
@@ -3398,6 +3429,10 @@ class CodexNativeAppServer:
                 if client is not None:
                     with contextlib.suppress(Exception):
                         await client.close()
+                raise
+            except _ContainedSocketError:
+                if client is not None:
+                    await client.close()
                 raise
             except Exception as exc:  # noqa: BLE001 - readiness retry boundary
                 last_error = exc

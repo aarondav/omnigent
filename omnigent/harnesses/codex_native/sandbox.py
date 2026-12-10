@@ -6,6 +6,9 @@ import asyncio
 import json
 import os
 import shutil
+import socket
+import stat
+import struct
 import sys
 import tomllib
 import uuid
@@ -15,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+import psutil
 import tomlkit
 
 from omnigent.harnesses.claude_native.bridge import (
@@ -46,6 +50,8 @@ from .app_server import (
     _POLICY_HOOK_MODULE,
     _TRUSTED_HOOK_STATUSES,
     CodexNativeAppServer,
+    _contained_socket_checks,
+    _ContainedSocketError,
     _our_hooks_from_list,
     _write_codex_policy_hooks_file,
 )
@@ -85,6 +91,37 @@ class _ContainedCodexNativeAppServer(CodexNativeAppServer):
     _relay: ClaudeNativeToolRelay | None = field(default=None, repr=False)
     _runtime: Path | None = field(default=None, repr=False)
     _daemon_dir: Path | None = field(default=None, repr=False)
+    _peer: tuple[int, float] | None = field(default=None, repr=False)
+    _socket_inode: tuple[int, int] | None = field(default=None, repr=False)
+
+    def _check_socket(self, connection: socket.socket | None) -> None:
+        info = self.socket_path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or (info.st_dev, info.st_ino) != self._socket_inode:
+            raise _ContainedSocketError("Contained Codex control socket was substituted")
+        if connection is None:
+            return
+        pid, uid, _ = struct.unpack(
+            "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )
+        try:
+            peer = psutil.Process(pid)
+            identity = (pid, peer.create_time())
+            if uid != os.getuid() or self.proc is None or self.proc.returncode is not None:
+                raise _ContainedSocketError(
+                    "Contained Codex control socket has an unexpected peer"
+                )
+            if self._peer is not None:
+                if identity != self._peer:
+                    raise _ContainedSocketError("Contained Codex control socket peer changed")
+            elif self.proc.pid not in [pid, *(parent.pid for parent in peer.parents())]:
+                raise _ContainedSocketError(
+                    "Contained Codex control socket peer is not the spawned app-server"
+                )
+            self._peer = identity
+        except psutil.Error as error:
+            raise _ContainedSocketError(
+                "Cannot authenticate contained Codex control socket peer"
+            ) from error
 
     @property
     def terminal_argv(self) -> list[str]:
@@ -102,6 +139,9 @@ class _ContainedCodexNativeAppServer(CodexNativeAppServer):
         try:
             # Only the parent persists trust. The CLI never gets a writable config.
             for attempt in range(2):
+                listen_path.unlink(missing_ok=True)
+                self._peer = None
+                self._socket_inode = None
                 await self._spawn_app_server_process(f"unix://{listen_path}")
                 async with asyncio.timeout(_APP_SERVER_READY_TIMEOUT_SECONDS):
                     while not (listen_path.is_symlink() or listen_path.exists()):
@@ -126,6 +166,16 @@ class _ContainedCodexNativeAppServer(CodexNativeAppServer):
                             f"Codex control socket is outside the private runtime: {actual_socket}"
                         )
                     self.socket_path = actual_socket
+                    while True:
+                        try:
+                            info = actual_socket.lstat()
+                            break
+                        except FileNotFoundError:
+                            await asyncio.sleep(0.05)
+                    if not stat.S_ISSOCK(info.st_mode):
+                        raise ValueError("Contained Codex control socket is not a real socket")
+                    self._socket_inode = (info.st_dev, info.st_ino)
+                    _contained_socket_checks[actual_socket] = self._check_socket
                     client = await self._wait_until_ready()
                 state = read_bridge_state(self.bridge_dir)
                 if state is not None:
@@ -155,6 +205,7 @@ class _ContainedCodexNativeAppServer(CodexNativeAppServer):
                 finally:
                     await client.close()
                 await super().close()
+                _contained_socket_checks.pop(self.socket_path, None)
                 self.socket_path.unlink(missing_ok=True)
                 listen_path.unlink(missing_ok=True)
         except BaseException:
@@ -165,6 +216,7 @@ class _ContainedCodexNativeAppServer(CodexNativeAppServer):
         try:
             await super().close()
         finally:
+            _contained_socket_checks.pop(self.socket_path, None)
             if self._worker is not None:
                 self._worker.close()
                 self._worker = None
