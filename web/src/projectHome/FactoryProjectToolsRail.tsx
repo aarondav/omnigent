@@ -13,20 +13,20 @@ import {
 } from "react";
 import { ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useProjects } from "@/hooks/useConversations";
-import type { Session } from "@/lib/types";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { cn } from "@/lib/utils";
 import { useParams, useSearchParams } from "@/lib/routing";
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { useProjectLeadToggle } from "./ProjectLeadButton";
 import { PROJECT_LEAD_TRIGGER_ATTRIBUTE, PROJECT_ID_PARAM } from "./projectHomeNavigation";
-import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
+import { FACTORY_SHARED_PROJECT_KEY, findSharedProject } from "./useFactoryProject";
 
 /**
  * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
@@ -139,9 +139,10 @@ export function FactoryProjectToolsRail({
   const { projectName = "" } = useParams<{ projectName: string }>();
   const [search] = useSearchParams();
   const projects = useProjects({ enabled: false });
+  // Keep the board's lookup available when a refetch uses this disabled observer's options.
   const shared = useQuery<string | null>({
     queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: skipToken,
+    queryFn: () => findSharedProject(projectName),
     enabled: false,
   });
   const projectId =
@@ -160,9 +161,9 @@ export function FactoryProjectToolsRail({
   const leadAttention = attention.lead;
   const leadLabel = leadAttention ? `Lead chat: ${leadAttention}` : "Lead chat";
   // Reads the Lead session's harness only from the cache, so the badge never adds a request.
-  const { data: leadSession } = useQuery<Session>({
-    queryKey: ["session", leadSessionId ?? null],
-    queryFn: skipToken,
+  const { data: leadSession } = useQuery({
+    ...sessionQueryOptions(leadSessionId),
+    enabled: false,
   });
   const panelId = useId();
   const tools = FACTORY_PROJECT_TOOLS.filter(
