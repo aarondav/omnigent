@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -15,6 +16,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -151,8 +153,11 @@ class PreparedBuilder:
                 finally:
                     self.child_control.close()
                 return self._ready()
-            except BaseException:
-                self.close()
+            except BaseException as error:
+                try:
+                    self.close()
+                except Exception as cleanup_error:
+                    error.add_note(f"Builder cleanup also failed: {cleanup_error}")
                 raise
 
     def _packet(self) -> tuple[dict, int, int]:
@@ -219,13 +224,25 @@ class PreparedBuilder:
         if self._connection_fd is not None:
             os.close(self._connection_fd)
             self._connection_fd = None
-        if self._process is not None:
-            self._process.wait(timeout=30)
-            if self._process.stderr is not None:
-                self._process.stderr.close()
-        for path in (self.root, self.rootless_state):
-            if path.exists():
-                shutil.rmtree(path)
+        try:
+            if self._process is not None:
+                try:
+                    self._process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(self._process.pid, signal.SIGKILL)
+                    self._process.wait(timeout=5)
+        finally:
+            try:
+                if self._process is not None and self._process.stderr is not None:
+                    self._process.stderr.close()
+            finally:
+                try:
+                    if self.root.exists():
+                        shutil.rmtree(self.root)
+                finally:
+                    if self.rootless_state.exists():
+                        shutil.rmtree(self.rootless_state)
 
 
 def builder_view(
@@ -294,6 +311,10 @@ def prepare_builder(
     for location in locations:
         if location:
             refuse_write_grants(Path(location), grants)
+    library_directory = sysconfig.get_config_var("LIBDIR")
+    library_name = sysconfig.get_config_var("LDLIBRARY")
+    if library_directory and library_name:
+        refuse_write_grants(Path(library_directory) / library_name, grants)
     bwrap = trusted_path(
         Path(shutil.which("bwrap", path=_SYSTEM_PATH) or "/missing-bwrap"), grants
     )

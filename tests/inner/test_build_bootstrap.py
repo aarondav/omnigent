@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -46,10 +49,12 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targe
         "existing-helpers",
         "existing-helpers-import-directory",
         "existing-helpers-import-module",
+        "existing-helpers-shared-library",
         "mapping-failure",
         "filtered-view",
         "builtin-frontend",
         "private-instance",
+        "private-instance-stuck",
         "separate-uid",
         "net-mismatch",
     ],
@@ -83,25 +88,32 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert not any("setuid" in arg or "sudo" in arg for arg in command)
         with pytest.raises(ValueError, match="existing setuid"):
             mapping_helper(Path("/bin/false"), ())
-        grants = [
-            ([Path(sys.executable).resolve().parent], []),
-            ([], [Path(sys.executable).resolve()]),
-        ]
-        if case == "existing-helpers-import-directory":
-            grants = [([Path(sysconfig.get_path("stdlib"))], [])]
-        elif case == "existing-helpers-import-module":
-            grants = [([], [Path(os.__file__)])]
-        for roots, files in grants:
-            policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
-            with pytest.raises(ValueError, match="write grant"):
-                prepare_builder(
-                    tmp_path / "cache",
-                    FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
-                    policy,
-                    tmp_path,
-                    egress_environment={},
-                    snapshotter="native",
+        with tempfile.TemporaryDirectory(dir="/tmp") as interpreter_directory:
+            interpreter = Path(interpreter_directory) / "python"
+            shutil.copyfile(sys.executable, interpreter)
+            interpreter.chmod(0o500)
+            monkeypatch.setattr(sys, "executable", str(interpreter))
+            grants = [([interpreter.parent], []), ([], [interpreter])]
+            if case == "existing-helpers-import-directory":
+                grants = [([Path(sysconfig.get_path("stdlib"))], [])]
+            elif case == "existing-helpers-import-module":
+                grants = [([], [Path(os.__file__)])]
+            elif case == "existing-helpers-shared-library":
+                library = Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var(
+                    "LDLIBRARY"
                 )
+                grants = [([], [library.resolve()])]
+            for roots, files in grants:
+                policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
+                with pytest.raises(ValueError, match="write grant"):
+                    prepare_builder(
+                        tmp_path / "cache",
+                        FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
+                        policy,
+                        tmp_path,
+                        egress_environment={},
+                        snapshotter="native",
+                    )
     elif case == "mapping-failure":
         for mapping in ["0 1000 1\n", "1 1000 10\n", "0 1000 0\n"]:
             with pytest.raises(ValueError):
@@ -146,7 +158,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         }
         assert daemon["insecure-entitlements"] == []
         assert daemon["worker"]["containerd"]["enabled"] is False
-    elif case == "private-instance":
+    elif case.startswith("private-instance"):
         # A real external helper failure must refuse admission and remove both roots.
         root, state = tmp_path / "builder", tmp_path / "rootless"
         root.mkdir(mode=0o700)
@@ -163,14 +175,34 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             assert (root / "state").stat().st_mode & 0o777 == 0o700
         (root / "state" / "partial").write_text("partial")
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        launch = PreparedBuilder(root, state, ("/bin/false",), parent, child)
-        with pytest.raises(RuntimeError):
-            launch.start()
-        assert not root.exists() and not state.exists()
-        assert parent.fileno() == child.fileno() == -1
-        assert launch._process is not None and launch._process.stderr.closed
-        with pytest.raises(RuntimeError, match="repeated or shared"):
-            launch.start()
+        helper: tuple[str, ...] = ("/bin/false",)
+        if case == "private-instance-stuck":
+            helper = (
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                f"import os, time; os.close({child.fileno()}); time.sleep(120)",
+            )
+        launch = PreparedBuilder(root, state, helper, parent, child)
+        try:
+            with pytest.raises(RuntimeError, match="Trusted builder startup failed"):
+                launch.start()
+            assert not root.exists() and not state.exists()
+            assert parent.fileno() == child.fileno() == -1
+            assert launch._process is not None and launch._process.stderr.closed
+            assert launch._process.returncode is not None
+            if case == "private-instance-stuck":
+                assert launch._process.returncode == -signal.SIGKILL
+            with pytest.raises(RuntimeError, match="repeated or shared"):
+                launch.start()
+        finally:
+            if launch._process is not None:
+                if launch._process.poll() is None:
+                    launch._process.kill()
+                launch._process.wait(timeout=5)
+                if launch._process.stderr is not None:
+                    launch._process.stderr.close()
     elif case == "separate-uid":
         # Distinct physical IDs plus capability removal are required; UID 0 stays the agent.
         for count in [2, 65537]:

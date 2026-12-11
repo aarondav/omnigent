@@ -79,7 +79,7 @@ the private state paths, without inheriting daemon or agent environment values.
 The literal runtime digest is checked against the distribution manifest by a
 contract test because the copied guard cannot import application code.
 
-There is still no bootstrap or activation caller. Before using these components,
+Nothing activates the bootstrap yet. Before using these components,
 the trusted bootstrap must install the guard under an isolated trusted Python
 interpreter and supply its protected sibling `policy.json` containing `state`,
 `runc`, `limits` and `seccomp`. The file and guard directory must be outside all
