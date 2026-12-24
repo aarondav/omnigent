@@ -114,8 +114,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 ## Features
 
 - [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
-- [Factory ticket creation and media](./factory-ticket-media.md) covers inline
-  filing and image/video context in descriptions and comments.
+- [Factory tickets, priority and media](./factory-ticket-media.md) covers board
+  priority editing and sorting, inline filing and image/video context.
 
 - [Factory Config navigation](./factory-rules.md) covers the Factory-only Config shell,
   stable views, the access list with permission levels, and the Share action. **Config → Ticket kinds → Edit**
