@@ -333,6 +333,8 @@ export interface TicketCardStatus {
 }
 
 export interface Ticket {
+  /** Omitted by servers without priority support; zero means no priority. */
+  priority?: 0 | 1 | 2 | 3 | 4;
   id: string;
   /** Optional display number; older servers omit it. */
   number?: number | null;
@@ -505,6 +507,7 @@ export interface TicketPullRequestOutput {
 }
 
 export interface TicketEdit {
+  priority?: 0 | 1 | 2 | 3 | 4;
   outputs?: TicketPullRequestOutput[];
   title?: string;
   description?: string;
