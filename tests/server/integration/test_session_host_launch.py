@@ -558,6 +558,10 @@ async def _answer_runner_status_then_wait_for_launch(
         "host-cleanup-race",
         "relaunch-cleanup-race",
         "wake-cleanup-race",
+        "managed-relaunch-cleanup-race",
+        "relaunch-bind-fault",
+        "host-bind-fault",
+        "wake-wait-timeout",
         "host-unfile-race",
         "inline-flip",
         "host-flip",
@@ -589,8 +593,9 @@ async def test_inline_launch_binds_runner_and_returns_host(
         db_uri, f"sqlite:///{tmp_path / 'history.db'}" if split else None
     )
     binding = binding.removeprefix("split-")
-    wake = binding.startswith("wake-")
+    wake = binding.startswith(("wake-", "managed-"))
     woken: list[ApplicationCommunicator] = []
+    gave_up = threading.Event()
     options: dict[str, Any] = {}
     if wake:
         from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
@@ -599,11 +604,20 @@ async def test_inline_launch_binds_runner_and_returns_host(
         loop = asyncio.get_running_loop()
 
         def reconnect(invocation: Any) -> None:
+            if binding == "wake-wait-timeout":
+                import click
+
+                # The host fails to start only after the waiting request gave up.
+                assert gave_up.wait(budget(10))
+                raise click.ClickException("simulated in-sandbox host start failure")
             # The resumed sandbox's host dials back over the real tunnel.
             connected = _connect_host(app, invocation.host_id, name=invocation.host_name)
             woken.append(asyncio.run_coroutine_threadsafe(connected, loop).result(budget(10)))
 
-        launcher = FakeSandboxLauncher(on_host_start=reconnect, can_resume=True)
+        # A non-resumable host relaunches a fresh sandbox generation instead of waking.
+        launcher = FakeSandboxLauncher(
+            on_host_start=reconnect, can_resume=not binding.startswith("managed-")
+        )
         options["sandbox_config"] = ManagedSandboxDeployment.single(
             ManagedSandboxConfig(
                 server_url="https://managed.example.test",
@@ -897,6 +911,87 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
                     return
+                if binding.endswith(("-bind-fault", "-wait-timeout")):
+                    from omnigent.server.routes._sessions import orchestration
+                    from omnigent.server.routes._sessions.helpers import (
+                        ManagedLaunchWaitTimeoutError,
+                    )
+                    from omnigent.server.routes.sessions import (
+                        _launch_runner_on_host,
+                        _maybe_relaunch_managed_sandbox,
+                    )
+
+                    faulted: list[str] = []
+
+                    def fail_bind(_connection, _cursor, _statement, *_args):
+                        operation = current_query_name() or ""
+                        if not faulted and operation.endswith(
+                            ("set_runner_id", "replace_runner_id")
+                        ):
+                            # The bind's write fails after admission voided the receipt.
+                            faulted.append(operation)
+                            raise RuntimeError("Binding storage unavailable")
+
+                    responder = asyncio.create_task(
+                        _serve_one_launch(comm, launch_status="launched")
+                    )
+                    sa.event.listen(store._engine, "before_cursor_execute", fail_bind)
+                    try:
+                        if wake:
+                            with pytest.raises(ManagedLaunchWaitTimeoutError):
+                                await _maybe_relaunch_managed_sandbox(
+                                    session_id=created.id,
+                                    conv=store.get_conversation(created.id),
+                                    app_state=app.state,
+                                    conversation_store=store,
+                                    launch_wait_s=0.01,
+                                )
+                            # The wake still runs, so its task, not the request, owns the void.
+                            assert not has_cleared_runner_receipt(
+                                store.get_conversation(created.id)
+                            )
+                            gave_up.set()
+                            await asyncio.wait_for(
+                                asyncio.gather(*orchestration._managed_launch_tasks),
+                                timeout=budget(10),
+                            )
+                        elif binding.startswith("host-"):
+                            async with httpx.AsyncClient(
+                                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                                base_url="http://test",
+                            ) as probe:
+                                failed = await probe.post(
+                                    f"/v1/hosts/{_HOST_ID}/runners",
+                                    json={"session_id": created.id, "workspace": _WORKSPACE},
+                                )
+                            assert failed.status_code == 500, failed.text
+                        else:
+                            registry = app.state.host_registry
+                            with pytest.raises(RuntimeError, match="Binding storage"):
+                                await _launch_runner_on_host(
+                                    created, store, registry, registry.get(_HOST_ID)
+                                )
+                        assert bool(faulted) is not wake
+                        current = store.get_conversation(created.id)
+                        # No launch frame went out, so the attempt's every token came back.
+                        assert current.runner_id is None and has_cleared_runner_receipt(current)
+                        assert not responder.done()
+                        cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                        assert cleaned.status_code == 200, cleaned.text
+                        deleted = await client.delete(
+                            f"/v1/projects/{project_id}",
+                            params={"require_session_cleanup": "true"},
+                        )
+                        assert deleted.status_code == 200, deleted.text
+                    finally:
+                        sa.event.remove(store._engine, "before_cursor_execute", fail_bind)
+                        gave_up.set()
+                        responder.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await responder
+                        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                        await comm.wait()
+                    return
             if binding == "relaunch-snapshot-race":
                 from omnigent.server.routes._sessions.helpers import _relaunch_locks
                 from omnigent.server.routes.sessions import _launch_runner_on_host
@@ -1086,14 +1181,18 @@ async def test_inline_launch_binds_runner_and_returns_host(
                         from omnigent.server.routes import sessions as sessions_module
 
                         # The wake voids the receipt, resumes the host, then launches on it.
-                        with pytest.raises(OmnigentError) as refused:
-                            await sessions_module._maybe_relaunch_managed_sandbox(
-                                session_id=created.id,
-                                conv=store.get_conversation(created.id),
-                                app_state=app.state,
-                                conversation_store=store,
+                        # A relaunch's refused bind is superseded, so its wait returns.
+                        try:
+                            outcome: object = (
+                                await sessions_module._maybe_relaunch_managed_sandbox(
+                                    session_id=created.id,
+                                    conv=store.get_conversation(created.id),
+                                    app_state=app.state,
+                                    conversation_store=store,
+                                )
                             )
-                        outcome: object = refused.value.code
+                        except OmnigentError as refused:
+                            outcome = refused.code
                         (host_tunnel,) = woken
                         assert not await _expect_no_launch(host_tunnel, budget_s=0.2)
                     elif binding.startswith("relaunch-"):
@@ -1117,6 +1216,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
                         "host": 400,
                         "relaunch": "session_binding_changed",
                         "wake": ErrorCode.RUNNER_UNAVAILABLE,
+                        "managed": True,
                     }
                     assert outcome == expected[binding.split("-")[0]]
                     assert voided.is_set()

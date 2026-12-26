@@ -211,7 +211,7 @@ from omnigent.server.project_cleanup_walks import (
     descendant_walks,
     require_cleanup_collection_size,
 )
-from omnigent.server.project_session_cleanup import restore_unlaunched_receipt
+from omnigent.server.project_session_cleanup import UnlaunchedReceiptGuard
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -7988,56 +7988,56 @@ async def _launch_runner_on_host_locked(
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
     voided = await host_registry.admit_launch(host_conn, conv.id)
-    if recovery is not None and (
-        recovery_allowed is None
-        or not await asyncio.to_thread(recovery_allowed)
-        or await asyncio.to_thread(conversation_store.get_session_recovery, conv.id) != recovery
-    ):
-        return _HostLaunchAttempt(
-            runner_id=conv.runner_id or "",
-            error_code="recovery_cancelled",
-            error="Recovery was superseded before runner launch",
-        )
-    superseded_runner_id = conv.runner_id
-    reap_superseded = await _owns_host_runner(conv, conversation_store)
-    binding_token = secrets.token_urlsafe(32)
-    new_runner_id = token_bound_runner_id(binding_token)
-
-    if recovery is not None:
-        launching = replace(recovery, launch_runner_id=new_runner_id)
-        if not await asyncio.to_thread(
-            conversation_store.replace_session_recovery, conv.id, recovery, launching
+    # No exit before the bind sends a launch frame, so each gives back the attempt's tokens.
+    async with UnlaunchedReceiptGuard(conversation_store, voided, request_void) as unlaunched:
+        if recovery is not None and (
+            recovery_allowed is None
+            or not await asyncio.to_thread(recovery_allowed)
+            or await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
+            != recovery
         ):
             return _HostLaunchAttempt(
                 runner_id=conv.runner_id or "",
                 error_code="recovery_cancelled",
                 error="Recovery was superseded before runner launch",
             )
-        recovery = launching
-    try:
-        # Only while the runner is still the one this launch read, so a claim a
-        # move took meanwhile isn't overwritten. The host may have changed: an
-        # admitted launch still goes ahead after its host is revoked.
-        bound_conv = await asyncio.to_thread(
-            conversation_store.replace_runner_id,
-            conv.id,
-            new_runner_id,
-            expected_runner=(
-                replace(conv, project_id=conv.project_id or original_project_id)
-                if original_project_id is not None
-                else conv
-            ),
-        )
-    except ValueError:
-        # Refused before any launch frame, so neither this attempt's void nor its
-        # request's launched anything.
-        for void in (voided, request_void):
-            await restore_unlaunched_receipt(conversation_store, void, (), bind_refused=True)
-        return _HostLaunchAttempt(
-            runner_id=conv.runner_id or "",
-            error_code="session_binding_changed",
-            error="the session's host or runner changed before the runner could start",
-        )
+        superseded_runner_id = conv.runner_id
+        reap_superseded = await _owns_host_runner(conv, conversation_store)
+        binding_token = secrets.token_urlsafe(32)
+        new_runner_id = token_bound_runner_id(binding_token)
+
+        if recovery is not None:
+            launching = replace(recovery, launch_runner_id=new_runner_id)
+            if not await asyncio.to_thread(
+                conversation_store.replace_session_recovery, conv.id, recovery, launching
+            ):
+                return _HostLaunchAttempt(
+                    runner_id=conv.runner_id or "",
+                    error_code="recovery_cancelled",
+                    error="Recovery was superseded before runner launch",
+                )
+            recovery = launching
+        try:
+            # Only while the runner is still the one this launch read, so a claim a
+            # move took meanwhile isn't overwritten. The host may have changed: an
+            # admitted launch still goes ahead after its host is revoked.
+            bound_conv = await asyncio.to_thread(
+                conversation_store.replace_runner_id,
+                conv.id,
+                new_runner_id,
+                expected_runner=(
+                    replace(conv, project_id=conv.project_id or original_project_id)
+                    if original_project_id is not None
+                    else conv
+                ),
+            )
+        except ValueError:
+            return _HostLaunchAttempt(
+                runner_id=conv.runner_id or "",
+                error_code="session_binding_changed",
+                error="the session's host or runner changed before the runner could start",
+            )
+        unlaunched.disarm()
     _notify_runner_rebound(conv.id)
     if recovery:
         rebound_recovery = replace(recovery, runner_id=new_runner_id)

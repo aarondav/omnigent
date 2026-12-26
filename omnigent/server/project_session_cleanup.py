@@ -116,6 +116,27 @@ async def restore_unlaunched_receipt(
         )
 
 
+class UnlaunchedReceiptGuard:
+    """Restore a launch attempt's voids on any exit until its bind disarms the guard."""
+
+    def __init__(
+        self, conversation_store: ConversationStore, *voids: ClearedRunnerReceiptVoid | None
+    ) -> None:
+        self._conversation_store = conversation_store
+        self._voids = list(voids)
+
+    def disarm(self) -> None:
+        """The bind settled the voids, and a launch frame may follow it."""
+        self._voids.clear()
+
+    async def __aenter__(self) -> UnlaunchedReceiptGuard:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        for void in self._voids:
+            await restore_unlaunched_receipt(self._conversation_store, void, (), bind_refused=True)
+
+
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _MEMBER_TEARDOWN_LABEL = PROJECT_CLEANUP_MEMBER_LABEL_KEY

@@ -9741,8 +9741,8 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         try:
             meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
-        except ValueError:
-            # Refused under the row locks before binding, so no launch used this void.
+        except Exception:
+            # No launch frame precedes the bind; a committed bind's runner makes this a no-op.
             if own_void is not None:
                 self.restore_cleared_runner_receipt(own_void, bind_refused=True)
             raise

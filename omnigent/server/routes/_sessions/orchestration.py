@@ -220,7 +220,6 @@ from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
-    ManagedLaunch,
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
@@ -373,7 +372,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
-    ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -6917,6 +6915,7 @@ async def _run_managed_launch(
     keyed_wake: bool | None = None,
     stopped_session_id: str | None = None,
     role_session_ids: SessionIdCodec | None = None,
+    request_void: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -6992,6 +6991,7 @@ async def _run_managed_launch(
     :param role_session_ids: Deployment codec for the role's session ids.
     :param keyed_wake: On a relaunch, whether the host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param request_void: The kicking request's receipt void, owned by the runner launch's guard.
     """
     from omnigent.server.managed_hosts import (
         deployment_with_inference_snapshot,
@@ -7184,6 +7184,7 @@ async def _run_managed_launch(
             sandbox_profiles=sandbox_profiles,
             sandbox_profile=profile,
             held_runner_id=held_runner_id,
+            **({"request_void": request_void} if request_void is not None else {}),
         )
         if reusable is not None:
             existing, transfer = reusable
@@ -7351,6 +7352,7 @@ async def _bind_and_launch_managed_runner(
     sandbox_profile: dict[str, Any] | None = None,
     held_runner_id: str | None = None,
     reused_session: Conversation | None = None,
+    request_void: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Bind a provisioned managed host to its session and launch a runner.
@@ -7390,6 +7392,7 @@ async def _bind_and_launch_managed_runner(
         fresh sandbox is torn down, and the launch settles without failing the
         session. :func:`_start_managed_launch_task` releases the claim when the
         launch fails.
+    :param request_void: The kicking request's receipt void, handed to the runner launch's guard.
     """
     bind = asyncio.create_task(
         asyncio.to_thread(
@@ -7449,6 +7452,7 @@ async def _bind_and_launch_managed_runner(
                         host_conn,
                         # Only a move's launch replaces its own claim.
                         **({"replace_move_claim": True} if held_runner_id is not None else {}),
+                        **({"request_void": request_void} if request_void is not None else {}),
                     )
                     runner_id = launch_attempt.runner_id
                     runner_launch_acknowledged = launch_attempt.acknowledged
@@ -7633,7 +7637,6 @@ async def _maybe_relaunch_managed_sandbox(
     if conv.host_id is None:
         return False
     voided: ClearedRunnerReceiptVoid | None = None
-    admitted: set[str] = set()
     # Opened before the first await: a launch that succeeds leaves the tracker, so
     # only the watch tells "no launch" from "one finished while this request waited".
     with tracker.watch(session_id) as watch:
@@ -7679,53 +7682,43 @@ async def _maybe_relaunch_managed_sandbox(
         # uses (host_resume_supported). Both run in the background through this
         # same tracker, so the message parks on the rendezvous either way; only
         # the provision step differs.
-        # The background launch inherits this attempt's admission record.
-        with launch_admissions() as admitted:
-            if host_resume_supported(host, sandbox_config):
-                _kick_managed_wake(
-                    session_id=session_id,
-                    conv=conv,
-                    sandbox_config=sandbox_config,
-                    tracker=tracker,
-                    conversation_store=conversation_store,
-                    host_store=host_store,
-                    app_state=app_state,
-                    provider=host.sandbox_provider,
-                    voided=voided,
-                    keyed_wake=keyed_wake,
-                    # A wake no request started skips a running sandbox whose host is live
-                    # elsewhere, unless the row may read online only through a tunnel this
-                    # replica held.
-                    skip_if_running=not (
-                        held_local_tunnel
-                        or (
-                            isinstance(request, Request)
-                            if request_driven is None
-                            else request_driven
-                        )
-                    ),
-                )
-            else:
-                _kick_managed_relaunch(
-                    session_id=session_id,
-                    conv=conv,
-                    host=host,
-                    sandbox_config=sandbox_config,
-                    tracker=tracker,
-                    conversation_store=conversation_store,
-                    host_store=host_store,
-                    app_state=app_state,
-                    keyed_wake=keyed_wake,
-                )
+        # The kicked launch's task takes over this request's void (_start_kicked_launch).
+        if host_resume_supported(host, sandbox_config):
+            _kick_managed_wake(
+                session_id=session_id,
+                conv=conv,
+                sandbox_config=sandbox_config,
+                tracker=tracker,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                app_state=app_state,
+                provider=host.sandbox_provider,
+                voided=voided,
+                keyed_wake=keyed_wake,
+                # A wake no request started skips a running sandbox whose host is live elsewhere,
+                # unless the row may read online only through a tunnel this replica held.
+                skip_if_running=not (
+                    held_local_tunnel
+                    or (isinstance(request, Request) if request_driven is None else request_driven)
+                ),
+            )
+        else:
+            _kick_managed_relaunch(
+                session_id=session_id,
+                conv=conv,
+                host=host,
+                sandbox_config=sandbox_config,
+                tracker=tracker,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                app_state=app_state,
+                keyed_wake=keyed_wake,
+                voided=voided,
+            )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_kicked_managed_launch(
-            launch,
-            conv,
-            conversation_store,
-            launch_wait_s=launch_wait_s,
-            voided=voided,
-            admitted=admitted,
+        await _await_settled_managed_launch(
+            launch, conv, conversation_store, timeout_s=launch_wait_s
         )
     local_host_registry = getattr(app_state, "host_registry", None)
     if (
@@ -7750,30 +7743,24 @@ async def _maybe_relaunch_managed_sandbox(
                     await restore_unlaunched_receipt(conversation_store, voided, ())
                     voided = None
         if launch is None:
-            with launch_admissions() as admitted:
-                _kick_managed_wake(
-                    session_id=session_id,
-                    conv=conv,
-                    sandbox_config=sandbox_config,
-                    tracker=tracker,
-                    conversation_store=conversation_store,
-                    host_store=host_store,
-                    app_state=app_state,
-                    provider=host.sandbox_provider,
-                    voided=voided,
-                    keyed_wake=(
-                        _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
-                    ),
-                )
+            _kick_managed_wake(
+                session_id=session_id,
+                conv=conv,
+                sandbox_config=sandbox_config,
+                tracker=tracker,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                app_state=app_state,
+                provider=host.sandbox_provider,
+                voided=voided,
+                keyed_wake=(
+                    _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
+                ),
+            )
             launch = tracker.get(session_id)
         if launch is not None:
-            await _await_kicked_managed_launch(
-                launch,
-                conv,
-                conversation_store,
-                launch_wait_s=launch_wait_s,
-                voided=voided,
-                admitted=admitted,
+            await _await_settled_managed_launch(
+                launch, conv, conversation_store, timeout_s=launch_wait_s
             )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
@@ -7803,30 +7790,28 @@ async def _maybe_relaunch_managed_sandbox(
     return True
 
 
-async def _await_kicked_managed_launch(
-    launch: ManagedLaunch,
-    conv: Conversation,
+def _start_kicked_launch(
+    launch: Awaitable[None],
     conversation_store: ConversationStore,
-    *,
-    launch_wait_s: float | None,
     voided: ClearedRunnerReceiptVoid | None,
-    admitted: set[str],
-) -> None:
-    """Wait for a managed launch; restore this request's void unless it passed admission.
+) -> asyncio.Task[None]:
+    """Start a kicked launch whose task, not its request, ends that request's void.
 
-    A timed-out launch is still running, so its void stays.
+    Exactly one owner restores it: the launcher's guard once admission records the session,
+    else this task's end, after which nothing it started can bind.
     """
-    try:
-        await _await_settled_managed_launch(
-            launch, conv, conversation_store, timeout_s=launch_wait_s
-        )
-    except ManagedLaunchWaitTimeoutError:
-        raise
-    except OmnigentError:
-        await restore_unlaunched_receipt(conversation_store, voided, admitted)
-        raise
-    # A wake that left a running host alone settles without launching a runner.
-    await restore_unlaunched_receipt(conversation_store, voided, admitted)
+
+    async def run() -> None:
+        with launch_admissions() as admitted:
+            try:
+                await launch
+            finally:
+                # Without an admitted launch nothing launched, so an archive since keeps the claim.
+                await restore_unlaunched_receipt(
+                    conversation_store, voided, admitted, bind_refused=True
+                )
+
+    return asyncio.create_task(run())
 
 
 def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
@@ -8652,6 +8637,7 @@ def _kick_managed_relaunch(
     host_store: HostStore,
     app_state: Any,
     keyed_wake: bool | None = None,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Register and spawn the background relaunch for a dead sandbox.
@@ -8677,6 +8663,7 @@ def _kick_managed_relaunch(
         agent store the classifier is re-derived from.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param voided: The kicking request's receipt void, which the relaunch's task ends.
     """
     repos = _recorded_repo_workspaces(
         session_id,
@@ -8700,7 +8687,7 @@ def _kick_managed_relaunch(
             session_id,
             extra={"session_id": session_id},
         )
-    relaunch_task = asyncio.create_task(
+    relaunch_task = _start_kicked_launch(
         _run_managed_launch(
             session_id=session_id,
             owner=host.user_id,
@@ -8716,7 +8703,10 @@ def _kick_managed_relaunch(
             agent_id=conv.agent_id,
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
-        )
+            request_void=voided,
+        ),
+        conversation_store,
+        voided,
     )
     _managed_launch_tasks.add(relaunch_task)
     relaunch_task.add_done_callback(_managed_launch_tasks.discard)
@@ -8817,7 +8807,7 @@ def _kick_managed_wake_impl(
             extra={"session_id": session_id},
         )
     factory = getattr(app_state, "factory", None)
-    wake_task = asyncio.create_task(
+    wake_task = _start_kicked_launch(
         _run_managed_wake(
             session_id=session_id,
             conv=conv,
@@ -8839,7 +8829,9 @@ def _kick_managed_wake_impl(
                 else None
             ),
             voided=voided,
-        )
+        ),
+        conversation_store,
+        voided,
     )
     _managed_launch_tasks.add(wake_task)
     wake_task.add_done_callback(_managed_launch_tasks.discard)
@@ -9016,6 +9008,7 @@ async def _run_managed_wake(
                 agent_id=agent_id,
                 sandbox_profiles=sandbox_profiles,
                 keyed_wake=keyed_wake,
+                request_void=voided,
             )
             return
         _publish_sandbox_status(session_id, "connecting")
