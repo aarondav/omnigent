@@ -2782,6 +2782,59 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
 
 
+@pytest.mark.parametrize(
+    ("assignee", "recipient", "reads"),
+    [
+        pytest.param("running", "engineer", 26, id="unlinked-assignee"),
+        pytest.param(None, "designer", 27, id="no-assignee"),
+        pytest.param("closed", "designer", 30, id="assignee-session-closed"),
+        pytest.param("never-started", "designer", 27, id="assignee-without-session"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_reviewer_comments_reach_the_assignee_first(
+    board: _Board, assignee: str | None, recipient: str, reads: int
+) -> None:
+    """The Reviewer's comment reaches the assignee even when it isn't linked. When the assignee
+    can't take it, the linked commenter does and the router is told."""
+    project = board.project()
+    lead = board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    engineer = board.role(project, "Engineer", running=assignee != "never-started")
+    designer = board.role(project, "Designer")
+    sessions = {"engineer": engineer.active_session_id, "designer": designer.active_session_id}
+    project = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    assert project is not None and reviewer.active_session_id and sessions["designer"]
+    # Only the Designer is linked, and it commented last.
+    ticket = board.ticket(project, sessions["designer"])
+    labels = [{"key": ASSIGNEE_LABEL, "value": identity_assignee(engineer.id)}] if assignee else []
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, stage_id="review", add_labels=labels
+    )
+    board.comment(project, ticket, "Docs updated for the new flow.", by=sessions["designer"])
+    if assignee == "closed":
+        assert engineer.active_session_id is not None
+        board.conversations.set_labels(
+            engineer.active_session_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+        )
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    board.comment(project, ticket, "One blocking finding.", by=reviewer.active_session_id)
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await board.worker.run_pass()
+    relay, *notices = board.sent.turns
+    assert relay.session_id == sessions[recipient] and "One blocking finding." in relay.text
+    if assignee in (None, "running"):
+        assert notices == []
+    else:
+        [notice] = notices
+        assert notice.session_id == lead and f"session `{relay.session_id}` instead" in notice.text
+    # Reaching the assignee reads its session by id, and no more.
+    _assert_mention_budget(board, statements, reads, 3)
+
+
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(board: _Board) -> None:

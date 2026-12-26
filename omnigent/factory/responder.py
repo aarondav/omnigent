@@ -400,3 +400,15 @@ def relay_turn(
         f"`{ticket.id}`, which is in review.\n\n"
         f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{_RELAY_THEN[ask]}"
     )
+
+
+def relay_fallback_turn(
+    ticket: Ticket, author_session_id: str, fallback_session_id: str, *, author: RelayAuthor
+) -> str:
+    """The router's notice that a comment relayed in review went past the ticket's assignee."""
+    return (
+        f"Session `{author_session_id}`, {RELAY_AUTHORS[author]}, commented on ticket "
+        f"`{ticket.id}`, which is in review, but its assignee couldn't take it, so it went to "
+        f"session `{fallback_session_id}` instead. Read it with omnigent_factory__ticket_events. "
+        "If the assignee should act on it, start the assignee's session or reassign the ticket."
+    )

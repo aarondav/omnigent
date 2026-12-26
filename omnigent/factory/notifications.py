@@ -100,6 +100,7 @@ from omnigent.factory.responder import (
     RelayAuthor,
     comment_turn,
     relay_ask,
+    relay_fallback_turn,
     relay_turn,
     responder_order,
     review_turn,
@@ -376,6 +377,18 @@ class _Plan:
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
+
+
+def _with_notice(
+    tiers: Iterator[list[_Delivery] | None], notice: Callable[[Conversation], _Delivery]
+) -> Iterator[list[_Delivery] | None]:
+    """*tiers*, with *notice* naming the first session offered added to its tier."""
+    for tier in tiers:
+        if tier:
+            yield [*tier, notice(tier[0].session)]
+            yield from tiers
+            return
+        yield tier
 
 
 def _agent_authored(event: TicketEvent) -> bool:
@@ -2948,9 +2961,13 @@ class FactoryNotifications:
         )
         turn = relay_turn(ticket, author, text, author=kind, ask=ask)
         router = self._role_session(project, roles.get(router_id or ""))
+        # The assignee gets it first, linked or not, unless it's one of the reviewers.
+        worker_assignee = None if assignee in reviewer_ids else assignee
+        to_assignee = self._role_session(project, roles.get(worker_assignee or ""))
         excluded = {
             reviewer.id if reviewer is not None else None,
             router.id if router is not None else None,
+            to_assignee.id if to_assignee is not None else None,
             *also_reviewing,
         }
         tiers = self._worker_tiers(
@@ -2961,7 +2978,18 @@ class FactoryNotifications:
             excluded,
             lambda session: _Delivery(session, turn),
         )
-        return _Plan(tiers, relay=True)
+        if worker_assignee is None:
+            return _Plan(tiers, relay=True)
+        first = [[_Delivery(to_assignee, turn)]] if to_assignee is not None else []
+        if router is not None:
+            # Past the assignee, the router hears who got the comment instead.
+            tiers = _with_notice(
+                tiers,
+                lambda session: _Delivery(
+                    router, relay_fallback_turn(ticket, author, session.id, author=kind), False
+                ),
+            )
+        return _Plan(chain(first, tiers), relay=True)
 
     def _reviewer_sessions(
         self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles
