@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import shlex
+import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -16,6 +17,11 @@ from sqlalchemy import update
 
 from omnigent.db.db_models import SqlHost, workspace_scope
 from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
+from omnigent.onboarding.sandboxes.agent_sandbox_warm_pool import (
+    AgentSandboxWarmPoolLauncher,
+    WarmPoolHandle,
+)
 from omnigent.onboarding.sandboxes.base import RemoteCommandResult
 from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from omnigent.runtime import session_stream
@@ -162,6 +168,109 @@ def _age_heartbeat(db_uri: str, host_id: str) -> None:
         )
 
 
+class _SandboxApiError(Exception):
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+
+class _WakeSandboxApi:
+    """Model Kubernetes resources and host registration behind the real launcher."""
+
+    def __init__(self, hosts: HostStore, handle: WarmPoolHandle, *, running: bool) -> None:
+        self.hosts = hosts
+        self.handle = handle
+        self.running = running
+        self.starts = 0
+        self.status_lookups = 0
+        self.secret: dict[str, str] = {}
+
+    def close(self) -> None:
+        pass
+
+    def get_namespaced_custom_object(
+        self, group: str, version: str, namespace: str, plural: str, name: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        if plural == "sandboxclaims":
+            self.status_lookups += 1
+            return {
+                "metadata": {"uid": self.handle.claim_uid},
+                "status": {"sandbox": {"name": self.handle.sandbox_name}},
+            }
+        return {
+            "metadata": {
+                "uid": self.handle.sandbox_uid,
+                "ownerReferences": [{"uid": self.handle.claim_uid, "controller": True}],
+            }
+        }
+
+    def read_namespaced_pod(self, name: str, namespace: str, **kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=name,
+                deletion_timestamp=None,
+                owner_references=[SimpleNamespace(uid=self.handle.sandbox_uid, controller=True)],
+            ),
+            status=SimpleNamespace(phase="Running" if self.running else "Succeeded"),
+        )
+
+    def delete_namespaced_pod(self, name: str, namespace: str, **kwargs: Any) -> None:
+        self.running = False
+
+    def delete_namespaced_secret(self, name: str, namespace: str, **kwargs: Any) -> None:
+        self.secret.clear()
+
+    def create_namespaced_secret(
+        self, namespace: str, body: dict[str, Any], **kwargs: Any
+    ) -> None:
+        self.secret = body["stringData"]
+
+    def create_namespaced_custom_object(self, *args: Any, **kwargs: Any) -> None:
+        raise _SandboxApiError(409)
+
+    def patch_namespaced_custom_object(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+        body: dict[str, Any],
+        **kwargs: Any,
+    ) -> None:
+        container = body["spec"]["podTemplate"]["spec"]["containers"][0]
+        env = {item["name"]: item.get("value") for item in container["env"]}
+        self.hosts.upsert_on_connect(
+            host_id=env[HOST_ID_ENV_VAR],
+            name=env[HOST_NAME_ENV_VAR],
+            user_id="owner@example.com",
+            managed_token=self.secret[HOST_TOKEN_ENV_VAR],
+        )
+        self.starts += 1
+        self.running = True
+
+
+def _install_wake_sdk(monkeypatch: pytest.MonkeyPatch, api: _WakeSandboxApi) -> None:
+    """Replace only the optional external SDK; no cluster or credentials are needed."""
+    package = ModuleType("kubernetes")
+    client = ModuleType("kubernetes.client")
+    config = ModuleType("kubernetes.config")
+    rest = ModuleType("kubernetes.client.rest")
+    client.__dict__.update(
+        Configuration=SimpleNamespace,
+        ApiClient=lambda *_: api,
+        CoreV1Api=lambda *_: api,
+        BatchV1Api=lambda *_: api,
+        CustomObjectsApi=lambda *_: api,
+    )
+    config.__dict__.update(
+        ConfigException=_SandboxApiError, load_incluster_config=lambda **_: None
+    )
+    rest.__dict__["ApiException"] = _SandboxApiError
+    package.__dict__.update(client=client, config=config)
+    for module in (package, client, config, rest):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
 @pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
 async def test_requestless_wake_preserves_a_running_host_with_a_stale_heartbeat(
     db_uri: str,
@@ -235,6 +344,62 @@ async def test_requestless_wake_resumes_a_stopped_provider_without_a_status_hook
     credential_survived = hosts.resolve_launch_token(launch.host_id, original) is not None
     assert (len(provider.resumed), provider.start_count, credential_survived) == (1, 2, False)
     assert hosts.is_online(launch.host_id)
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["direct-stopped", "pooled-running"])
+@pytest.mark.usefixtures("resume_features")
+async def test_requestless_wake_uses_status_only_for_supported_sandbox_handles(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, pooled: bool
+) -> None:
+    """Direct handles retain automatic recovery while allocation handles retain status safety."""
+    hosts, initial, _, launch = await _launch(
+        db_uri, running=None, provider_type=_WakeProviderBase
+    )
+    original = initial.host_starts[0].token
+    handle = WarmPoolHandle(
+        "runners",
+        "claim",
+        "11111111-1111-1111-1111-111111111111",
+        "sb-fake-1",
+        "22222222-2222-2222-2222-222222222222",
+    )
+    sandbox_id = handle.encode() if pooled else handle.sandbox_name
+    api = _WakeSandboxApi(hosts, handle, running=pooled)
+    _install_wake_sdk(monkeypatch, api)
+    launcher = AgentSandboxWarmPoolLauncher(
+        image="host-image:test", namespace=handle.namespace, env=(), in_cluster=True
+    )
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == launch.host_id)
+            .values(sandbox_provider=launcher.provider, sandbox_id=sandbox_id)
+        )
+    _age_heartbeat(db_uri, launch.host_id)
+    deployment = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://server.example.com",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider=launcher.provider,
+        )
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+    state = SimpleNamespace(
+        host_store=hosts, sandbox_config=deployment, managed_launches=ManagedLaunchTracker()
+    )
+
+    await _maybe_wake_stale_resumable_managed_sandbox(
+        session_id=conv.id, conv=conv, app_state=state, conversation_store=conversations
+    )
+
+    credential_survived = hosts.resolve_launch_token(launch.host_id, original) is not None
+    assert (api.starts, credential_survived, api.status_lookups) == (
+        (0, True, 2) if pooled else (1, False, 0)
+    )
+    if not pooled:
+        assert hosts.is_online(launch.host_id)
 
 
 @pytest.mark.parametrize(

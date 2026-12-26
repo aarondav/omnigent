@@ -764,14 +764,18 @@ class SandboxLifecycle(ABC):
         """
         raise self._capability_error("resume a stopped sandbox")
 
+    def reports_status(self, sandbox_id: str) -> bool:
+        """Whether this sandbox has a status hook; override for mixed handle types."""
+        return type(self).is_running is not SandboxLifecycle.is_running
+
     def is_running(self, sandbox_id: str) -> bool | None:
         """
         Return whether the provider reports this sandbox as running.
 
-        Optional capability: inheriting this default means there is no status
-        hook, so automatic host wakes retain their existing resume behavior.
+        When :meth:`reports_status` is false for this sandbox, automatic host
+        wakes retain their existing resume behavior.
         For resumes that restart the host process, coordination defers automatic
-        recovery when an overridden hook returns ``None`` or raises. ``True``
+        recovery when a supported lookup returns ``None`` or raises. ``True``
         leaves the sandbox running, and ``False`` permits a restart. Automatic
         wakes therefore do not repair a dead host process inside a running sandbox. Explicit repair
         and host-preserving resumes retain their existing behavior.

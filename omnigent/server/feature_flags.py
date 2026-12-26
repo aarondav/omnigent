@@ -996,9 +996,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Resume a dormant managed host once across server replicas: each resume claims "
             "a shared lease and compatible same-session wakes share a task. Automatic "
-            "wakes with a provider status hook leave running sandboxes alone and defer "
+            "wakes with provider status for that sandbox leave running sandboxes alone and defer "
             "when status is unknown or lookup fails; only confirmed stopped status "
-            "permits restart. Providers without a hook resume as before. Automatic "
+            "permits restart. Sandboxes without a status hook resume as before. Automatic "
             "wakes do not repair a dead host process in a running sandbox; explicit "
             "repair and host-preserving resumes keep their existing behavior"
         ),

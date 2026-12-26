@@ -5441,11 +5441,11 @@ async def resume_managed_host(
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
         evidence that the tunnel is gone.
-    :param skip_if_running: With a provider status hook, an automatic wake may restart
-        the host only once the provider confirms the sandbox stopped. Running or
-        unknown status leaves the host and its credential alone, regardless of
-        heartbeat freshness. A running sandbox with a dead host therefore needs
-        explicit repair. Providers without a status hook, explicit repair and
+    :param skip_if_running: With a provider status hook for this sandbox, an automatic
+        wake may restart the host only once the provider confirms the sandbox stopped.
+        Running or unknown status leaves the host and its credential alone, regardless
+        of heartbeat freshness. A running sandbox with a dead host therefore needs
+        explicit repair. Sandboxes without a status hook, explicit repair and
         host-preserving resumes retain their existing behavior. Ignored while
         ``managed_resume_single_flight`` is off.
     :param on_stage: Session-scoped progress observer forwarded to the launcher's
@@ -5684,7 +5684,7 @@ async def _resume_managed_host(
             # Another replica may have woken the host before this claim.
             if not force and await asyncio.to_thread(host_store.is_online, host_id):
                 return
-            if skip_if_running and type(launcher).is_running is not SandboxLifecycle.is_running:
+            if skip_if_running and launcher.reports_status(sandbox_id):
                 running = await _provider_reports_running(launcher, host_id, sandbox_id)
                 if launcher.capabilities.resume_preserves_host:
                     leave_running = running is True and await asyncio.to_thread(
