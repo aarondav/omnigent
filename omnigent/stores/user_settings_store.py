@@ -35,6 +35,10 @@ from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
 )
+from omnigent.util.session_list_cursor import SESSION_LIST_CURSOR_SLOTS
+from omnigent.util.session_list_cursor import (
+    is_private_session_list_cursor as is_private_session_list_cursor,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -47,7 +51,6 @@ MAIN_SESSION_ID_KEY = "main_session.v1.session_id"
 # A stored session id is a short JSON string; readers stop past this.
 _MAX_MAIN_SESSION_VALUE_BYTES = 512
 _SESSION_LIST_CURSOR_PREFIX = "server.session_list_cursor.v1."
-_SESSION_LIST_CURSOR_SLOTS = 64
 _SESSION_LIST_CURSOR_TTL_SECONDS = 900
 
 
@@ -89,7 +92,7 @@ class UserSettingsStore:
         now = int(time.time())
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         keys = [
-            f"{_SESSION_LIST_CURSOR_PREFIX}{slot:02}" for slot in range(_SESSION_LIST_CURSOR_SLOTS)
+            f"{_SESSION_LIST_CURSOR_PREFIX}{slot:02}" for slot in range(SESSION_LIST_CURSOR_SLOTS)
         ]
 
         def write(session: Session) -> tuple[str | None, str | None]:
@@ -119,12 +122,14 @@ class UserSettingsStore:
                 except (ValueError, TypeError, zstandard.ZstdError):
                     expiries[key] = 0
             slot = min(
-                range(_SESSION_LIST_CURSOR_SLOTS), key=lambda index: expiries.get(keys[index], 0)
+                range(SESSION_LIST_CURSOR_SLOTS), key=lambda index: expiries.get(keys[index], 0)
             )
-            tokens = {
-                direction: f"{slot:02x}{secrets.token_hex(15)}" if position else None
-                for direction, position in (("before", before), ("after", after))
-            }
+            tokens = {}
+            for direction, position in (("before", before), ("after", after)):
+                prefix = f"{slot:02x}{secrets.token_hex(9)}"
+                tokens[direction] = (
+                    prefix + hashlib.sha256(prefix.encode()).hexdigest()[:12] if position else None
+                )
             value = json.dumps(
                 {
                     "digests": {
@@ -145,15 +150,21 @@ class UserSettingsStore:
         return run_write_transaction(self._session_immediate, "save_session_list_cursor", write)
 
     def resolve_session_list_cursor(
-        self, token: str, *, user_id: str | None, query: str, direction: str
+        self,
+        token: str,
+        *,
+        user_id: str | None,
+        query: str | Callable[[str], str | None],
+        direction: str,
+        on_match: Callable[[], None] | None = None,
     ) -> str | None:
-        """Resolve only a live, matching cursor in the caller's workspace and slot."""
+        """Notify a token digest match before checking its lifetime and gated query."""
         try:
             token = uuid.UUID(token).hex
             slot = int(token[:2], 16)
         except (ValueError, AttributeError):
             return None
-        if slot >= _SESSION_LIST_CURSOR_SLOTS or direction not in ("before", "after"):
+        if slot >= SESSION_LIST_CURSOR_SLOTS or direction not in ("before", "after"):
             return None
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         with self._session("resolve_session_list_cursor") as session:
@@ -175,13 +186,21 @@ class UserSettingsStore:
                 or not secrets.compare_digest(
                     value["digests"][direction], hashlib.sha256(token.encode()).hexdigest()
                 )
-                or value.get("query") != query
-                or type(value.get("expires")) is not int
-                or value["expires"] <= int(time.time())
             ):
                 return None
+            if on_match is not None:
+                on_match()
+            if type(value.get("expires")) is not int or value["expires"] <= int(time.time()):
+                return None
             position = value.get(direction)
-            return position if isinstance(position, str) else None
+            if not isinstance(position, str):
+                return None
+            expected_query = query(position) if callable(query) else query
+            return (
+                position
+                if isinstance(expected_query, str) and value.get("query") == expected_query
+                else None
+            )
         except (ValueError, TypeError, zstandard.ZstdError):
             return None
 

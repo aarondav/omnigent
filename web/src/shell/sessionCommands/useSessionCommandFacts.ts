@@ -21,6 +21,7 @@ import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { isSessionStoppable } from "@/lib/sessionStop";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
 import {
+  useFactoryRoleSessionActionsHidden,
   useFactorySessionProjectFixed,
   useFactorySessionProjectSharePath,
 } from "@/projectHome/useFactorySessionRole";
@@ -34,6 +35,7 @@ export function useSessionCommandFacts(
 ): SessionCommandFacts | null {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const projectSharePath = useFactorySessionProjectSharePath(conversation);
+  const factoryRoleCurrent = useFactoryRoleSessionActionsHidden(conversation);
   const sessionId = conversation?.id ?? null;
   const viewerId = useSidebarViewerId();
   const serverInfo = useServerInfo();
@@ -74,6 +76,7 @@ export function useSessionCommandFacts(
       indentedSibling: isIndentedSibling(conversation),
       factoryRole: hasFixedFactoryProject(conversation),
       projectAclOnly: projectSharePath !== null,
+      factoryRoleCurrent,
       atPinCapacity,
       pinSaving,
       unread: readState.unseen && (!active || readState.explicitlyUnread),
@@ -112,6 +115,7 @@ export function useSessionCommandFacts(
     conversation,
     hasFixedFactoryProject,
     projectSharePath,
+    factoryRoleCurrent,
     viewerId,
     projects,
     routedRoot,

@@ -23,10 +23,11 @@ from omnigent.db.db_models import (
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -36,6 +37,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes.projects import (
     _PROJECT_DELETE_PAGE_SIZE,
     _PROJECT_DELETE_PAGES_PER_REQUEST,
@@ -338,10 +340,12 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             allowed = [
                 check_session_access(BOB, target, required, permissions, conversations)
                 for target in (session_id, child.id)
-                for required in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE)
+                for required in (LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE)
             ]
         # A sub-agent delegates to its parent, as on main; a project never confers MANAGE.
-        assert allowed == [True, expected == LEVEL_EDIT, False] * 2
+        # Comment ranks between Read and Edit, so only a project's Edit lets Bob comment.
+        editor = expected == LEVEL_EDIT
+        assert allowed == [True, editor, editor, False] * 2
 
         enabled_users.remove(ALICE)
         assert await _level(client, session_id) is None
@@ -659,6 +663,57 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
             len({ALICE, BOB, RESERVED_USER_PUBLIC}.intersection(values)) == 1
             for _, _, values in root_reads
         )
+
+
+@pytest.mark.asyncio
+async def test_a_project_edit_grant_raises_a_session_comment_grant(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """
+    Bob's Comment grant on the session ranks below the Edit his project gives.
+
+    Comment is stored as 5, above Manage's 3 and Edit's 2, so comparing stored
+    values would skip the project or keep Comment. The session's detail and its
+    list row both report Edit.
+    """
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, session_id, LEVEL_COMMENT)
+
+        assert await _level(client, session_id) == LEVEL_EDIT
+        rows = (await client.get("/v1/sessions", headers=AS_BOB)).json()["data"]
+        assert [(row["id"], row["permission_level"]) for row in rows] == [(session_id, LEVEL_EDIT)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted", [LEVEL_READ, LEVEL_EDIT])
+async def test_a_project_grant_lets_its_editors_comment(
+    runtime_init: None, db_uri: str, tmp_path: Path, granted: int
+) -> None:
+    """
+    With no grant of his own, Bob may comment only when the project gives him Edit.
+
+    Comment is stored as 5, above every level a project gives, so comparing
+    stored values would refuse the project's Edit too.
+    """
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=granted)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    with project_session_access_scope(app.state.factory):
+        if granted == LEVEL_EDIT:
+            access = require_access_and_level_sync(
+                BOB, session_id, LEVEL_COMMENT, permissions, conversations
+            )
+            assert access.level == LEVEL_EDIT
+        else:
+            with pytest.raises(OmnigentError) as refused:
+                require_access_and_level_sync(
+                    BOB, session_id, LEVEL_COMMENT, permissions, conversations
+                )
+            assert refused.value.code == ErrorCode.FORBIDDEN
 
 
 @pytest.mark.asyncio
@@ -1283,7 +1338,14 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
                     ),
                 )
             )
-        assert result == {"error": "access_denied", "session_id": session_id}
+        assert result == {
+            "error": "access_denied",
+            "session_id": session_id,
+            "detail": (
+                "This session gets access from its Factory project. "
+                "Use the project's Share instead."
+            ),
+        }
         task = SqlAlchemyScheduledTaskStore(db_uri).create(
             uuid.uuid4().hex, "daily", "work", "FREQ=HOURLY", None, AGENT_ID, "UTC"
         )

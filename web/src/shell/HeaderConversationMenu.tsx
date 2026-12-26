@@ -52,6 +52,7 @@ import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
 import {
+  useFactoryRoleSessionActionsHidden,
   useFactorySessionProjectFixed,
   useFactorySessionProjectSharePath,
 } from "@/projectHome/useFactorySessionRole";
@@ -177,6 +178,8 @@ export function HeaderConversationMenu({
   const previousConversationId = useRef(conversation.id);
   const isPinned = isSessionPinned(conversation);
   const canPin = !isIndentedSibling(conversation);
+  // A Factory role's current session pins on its team, and Stop pauses it instead of Archive.
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const isArchived = conversation.archived === true;
   const canAddAgent = !isArchived && info !== "loading" && info.sibling_sessions;
   const addAgentPath = `/?sibling=${encodeURIComponent(conversation.id)}`;
@@ -278,11 +281,16 @@ export function HeaderConversationMenu({
       ? unpinWithUndo(queryClient, togglePinned.mutateAsync, conversation.id, conversation)
       : togglePinned.mutate({ id: conversation.id, pinned: true });
   // Desktop Session → Pin (⌥⌘P), Archive (⇧⌘A) and Fork (⌥⌘F) act on the session shown here.
-  // Like the menu item, Pin waits out a pending pin write (from any row).
-  useDesktopCommand("toggle-pin-session", pinSaving || !canPin ? null : togglePin, {
-    active: isPinned,
+  // Like the menu item, Pin waits out a pending pin write (from any row). A role's current
+  // session leaves Pin and Archive unhandled, so the shell disables them.
+  useDesktopCommand(
+    "toggle-pin-session",
+    pinSaving || !canPin || roleActionsHidden ? null : togglePin,
+    { active: isPinned },
+  );
+  useDesktopCommand("archive-session", roleActionsHidden ? null : archiveConversation, {
+    active: isArchived,
   });
-  useDesktopCommand("archive-session", archiveConversation, { active: isArchived });
   useDesktopCommand("fork-session", canFork && !forkDisabledReason ? onFork : null);
   const desktopShortcuts = supportsDesktopCommands();
   const runOpenSessionCommand = (id: OpenSessionCommandId) => {
@@ -327,6 +335,7 @@ export function HeaderConversationMenu({
     facts: {
       canAddAgent: canAddAgent === true,
       pinnable: canPin,
+      factoryRoleCurrent: roleActionsHidden,
       pinned: isPinned,
       pinSaving,
       canShare: canShare && !projectSharePath,
@@ -371,7 +380,7 @@ export function HeaderConversationMenu({
           Open in new window
         </DropdownMenuItem>
       )}
-      {canPin && (
+      {canPin && !roleActionsHidden && (
         <DropdownMenuItem
           data-testid="header-pin-conversation"
           className={itemClass}
@@ -539,21 +548,23 @@ export function HeaderConversationMenu({
         </>
       )}
       <DropdownMenuSeparator />
-      <DropdownMenuItem
-        data-testid="header-archive-conversation"
-        className={itemClass}
-        onSelect={archiveConversation}
-      >
-        {isArchived ? (
-          <ArchiveRestoreIcon className="size-3.5" />
-        ) : (
-          <ArchiveIcon className="size-3.5" />
-        )}
-        {isArchived ? "Unarchive" : "Archive"}
-        {desktopShortcuts && (
-          <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
-        )}
-      </DropdownMenuItem>
+      {!roleActionsHidden && (
+        <DropdownMenuItem
+          data-testid="header-archive-conversation"
+          className={itemClass}
+          onSelect={archiveConversation}
+        >
+          {isArchived ? (
+            <ArchiveRestoreIcon className="size-3.5" />
+          ) : (
+            <ArchiveIcon className="size-3.5" />
+          )}
+          {isArchived ? "Unarchive" : "Archive"}
+          {desktopShortcuts && (
+            <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
+          )}
+        </DropdownMenuItem>
+      )}
       <DropdownMenuItem
         data-testid="header-delete-conversation"
         className={itemClass}
