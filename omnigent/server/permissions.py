@@ -25,7 +25,11 @@ from omnigent.server.auth import (
     level_rank,
     level_satisfies,
 )
-from omnigent.server.session_sharing import factory_session_policy_scope, project_policy_read_scope
+from omnigent.server.session_sharing import (
+    factory_session_policy_scope,
+    project_policy_read_scope,
+    remember_session_root,
+)
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -289,6 +293,10 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
+    # A stream's Factory recheck reads this root's project from here, with no new read.
+    location = getattr(conversation_store, "storage_location", None)
+    if location is not None:
+        remember_session_root(location, conv)
     if permission_store.check_access(
         user_id,
         conv.id,

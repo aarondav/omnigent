@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Protocol
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -77,6 +77,7 @@ class FactorySessionPolicy(Protocol):
 class _ProjectPolicyReads:
     projects: dict[tuple[str, int, str], Project | None] = field(default_factory=dict)
     active: dict[tuple[str, int, str], bool] = field(default_factory=dict)
+    roots: dict[tuple[str, int, str], Conversation] = field(default_factory=dict)
     lock: Any = field(default_factory=threading.RLock)
 
 
@@ -151,6 +152,23 @@ def read_session_policy_project(storage_location: str, project_id: str) -> Proje
         return None
     with reads.lock:
         return reads.projects.get((storage_location, current_workspace_id(), project_id))
+
+
+def remember_session_root(storage_location: str, root: Conversation) -> None:
+    """Keep the root a parent walk reached while Factory may be on, in memory only."""
+    reads = _project_policy_reads.get()
+    if reads is not None and factory_session_policy_enabled():
+        with reads.lock:
+            reads.roots[(storage_location, current_workspace_id(), root.id)] = root
+
+
+def read_session_root(storage_location: str, root_id: str) -> Conversation | None:
+    """The root an earlier parent walk in this operation reached, without a store read."""
+    reads = _project_policy_reads.get()
+    if reads is None:
+        return None
+    with reads.lock:
+        return reads.roots.get((storage_location, current_workspace_id(), root_id))
 
 
 def remember_session_policy_project(

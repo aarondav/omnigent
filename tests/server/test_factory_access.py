@@ -431,14 +431,15 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("factory_users", "filed", "ends"),
+    ("factory_users", "filed", "ends", "child"),
     [
-        ({ALICE}, True, True),
-        (set(), True, False),
-        ({ALICE, BOB}, False, False),
-        (None, False, False),
+        ({ALICE}, True, True, False),
+        ({ALICE}, True, True, True),
+        (set(), True, False, False),
+        ({ALICE, BOB}, False, False, False),
+        (None, False, False, False),
     ],
-    ids=["owner-on", "everyone-off", "unfiled", "factory-off"],
+    ids=["owner-on", "owner-on-child", "everyone-off", "unfiled", "factory-off"],
 )
 async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
     runtime_init: None,
@@ -448,10 +449,12 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
     factory_users: set[str] | None,
     filed: bool,
     ends: bool,
+    child: bool,
 ) -> None:
     """While the project owner has Factory, a revoked viewer's stream ends at its next event.
 
-    Bob's own flag is off there. Otherwise, as on main, the stream keeps going and reads nothing.
+    Bob's own flag is off there, and a sub-agent's stream follows its root's project.
+    Otherwise, as on main, the stream keeps going and reads nothing.
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
@@ -474,10 +477,19 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                 _shares(db_uri, project_id, LEVEL_READ)
             else:
                 app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
-            event = {"type": "session.status", "conversation_id": session_id, "status": "running"}
-            collector = await start_session_stream_collector(session_id)
+            stream_id = session_id
+            if child:
+                stream_id = (
+                    SqlAlchemyConversationStore(db_uri)
+                    .create_conversation(
+                        kind="sub_agent", parent_conversation_id=session_id, agent_id=AGENT_ID
+                    )
+                    .id
+                )
+            event = {"type": "session.status", "conversation_id": stream_id, "status": "running"}
+            collector = await start_session_stream_collector(stream_id)
             task = asyncio.create_task(
-                client.get(f"/v1/sessions/{session_id}/stream", headers=AS_BOB)
+                client.get(f"/v1/sessions/{stream_id}/stream", headers=AS_BOB)
             )
             try:
                 assert [v["user_id"] for v in (await collector.next_event())["viewers"]] == [BOB]
@@ -488,7 +500,7 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                 # One published before the stream subscribes is not seen, so keep publishing.
                 with recorded_statements(db_uri) as statements:
                     for _ in range(200 if ends else 50):
-                        session_stream.publish(session_id, event)
+                        session_stream.publish(stream_id, event)
                         if task.done():
                             break
                         await asyncio.sleep(0.01)
@@ -502,7 +514,7 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                     # No access read per event; the open's own snapshot may still be running.
                     assert not [sql for sql in statements if "session_permissions" in sql]
                     for _ in range(200):
-                        session_stream.close(session_id)
+                        session_stream.close(stream_id)
                         if task.done():
                             break
                         await asyncio.sleep(0.01)
@@ -510,7 +522,7 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                     assert '"session.status"' in response.text, response.text
                 assert response.status_code == 200
             finally:
-                session_stream.close(session_id)
+                session_stream.close(stream_id)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 await collector.stop()
