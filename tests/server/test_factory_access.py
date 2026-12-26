@@ -409,6 +409,73 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
+async def test_revoked_viewers_stream_ends_only_while_factory_may_be_on(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    factory_on: bool,
+) -> None:
+    """With Factory on, a revoked viewer's stream ends at its next event; off, it keeps going."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+    from tests.server.helpers import start_session_stream_collector
+
+    # Recheck before every event, not after the session-updates interval.
+    monkeypatch.setattr(sessions_module, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.0)
+    app, _ = _app(db_uri, tmp_path, "factory" if factory_on else "")
+    try:
+        async with _client(app) as client:
+            session_id = _seed_session(db_uri, ALICE)
+            shared = await client.put(
+                f"/v1/sessions/{session_id}/permissions",
+                json={"user_id": BOB, "level": LEVEL_READ},
+                headers=AS_ALICE,
+            )
+            assert shared.status_code == 200, shared.text
+            event = {"type": "session.status", "conversation_id": session_id, "status": "running"}
+            collector = await start_session_stream_collector(session_id)
+            task = asyncio.create_task(
+                client.get(f"/v1/sessions/{session_id}/stream", headers=AS_BOB)
+            )
+            try:
+                assert [v["user_id"] for v in (await collector.next_event())["viewers"]] == [BOB]
+                revoked = await client.delete(
+                    f"/v1/sessions/{session_id}/permissions/{BOB}", headers=AS_ALICE
+                )
+                assert revoked.status_code == 204, revoked.text
+                # One published before the stream subscribes is not seen, so keep publishing.
+                for _ in range(200 if factory_on else 50):
+                    session_stream.publish(session_id, event)
+                    if task.done():
+                        break
+                    await asyncio.sleep(0.01)
+                if factory_on:
+                    response = await asyncio.wait_for(task, 2.0)
+                    assert '"session.status"' not in response.text, response.text
+                    assert "[DONE]" not in response.text
+                else:
+                    # As on main: an open stream outlives a plain share revoke.
+                    assert not task.done()
+                    for _ in range(200):
+                        session_stream.close(session_id)
+                        if task.done():
+                            break
+                        await asyncio.sleep(0.01)
+                    response = await asyncio.wait_for(task, 2.0)
+                    assert '"session.status"' in response.text, response.text
+                assert response.status_code == 200
+            finally:
+                session_stream.close(session_id)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await collector.stop()
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("order", ["asc", "desc"])
 @pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
 async def test_session_list_private_cursor_crosses_revoked_page(

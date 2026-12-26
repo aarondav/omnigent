@@ -5482,6 +5482,45 @@ def register_events_routes(
     # Live-tail only. Clients reconnect via GET /v1/sessions/{id}
     # for snapshot, then open a new stream; events that fire
     # between are deduped client-side by item id (see API.md).
+    def _stream_access_recheck(
+        user_id: str | None, conv: Conversation, level: int | None
+    ) -> Callable[[], Awaitable[bool]] | None:
+        """The session-updates read that keeps a non-owner viewer's stream open.
+
+        Access is decided at the session's root. Only while Factory may be on: owners,
+        servers without permissions and streams opened with Factory off get none.
+        """
+        from omnigent.server.session_sharing import (
+            factory_session_policy_enabled,
+            project_policy_read_scope,
+        )
+
+        if (
+            permission_store is None
+            or level == LEVEL_OWNER
+            or not factory_session_policy_enabled()
+        ):
+            return None
+        root_id = conv.root_conversation_id or conv.id
+
+        def readable() -> bool:
+            from omnigent.db.utils import shared_read_scope
+            from omnigent.server.routes.sessions.routes_core import _readable_watched_sessions
+
+            # Fresh project facts each pass: the request's own read scope lasts as long
+            # as the stream.
+            with project_policy_read_scope(fresh=True), shared_read_scope():
+                sessions, *_ = _readable_watched_sessions(
+                    conversation_store, permission_store, [root_id], user_id, None
+                )
+            return bool(sessions)
+
+        async def recheck() -> bool:
+            # Read live each pass, so turning Factory off stops the reads.
+            return not factory_session_policy_enabled() or await asyncio.to_thread(readable)
+
+        return recheck
+
     @router.get(
         "/sessions/{session_id}/stream",
         # response_model=None: returns StreamingResponse, not a model.
@@ -5666,6 +5705,7 @@ def register_events_routes(
                     auth_provider=auth_provider,
                     permission_store=permission_store,
                 ),
+                still_readable=_stream_access_recheck(user_id, conv, access.level),
             ),
             media_type="text/event-stream",
             headers={

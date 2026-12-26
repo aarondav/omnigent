@@ -585,6 +585,57 @@ def _filter_project_session_grants(
     return set(governed), levels
 
 
+def _readable_watched_sessions(
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    watched: list[str],
+    user_id: str | None,
+    connection: HTTPConnection | None,
+) -> tuple[list[Conversation], dict[str, list[SessionPermission]], bool, dict[str, int]]:
+    """The watched sessions *user_id* may still read, as each session-updates pass decides.
+
+    :returns: The readable sessions with the grants, admin flag and project levels read.
+    """
+    if permission_store is not None:
+        perms_by_conv = permission_store.list_for_sessions(watched)
+        user_is_admin = permission_store.is_admin(user_id) if user_id is not None else False
+    else:
+        perms_by_conv = {}
+        user_is_admin = False
+    by_id = conversation_store.get_conversations(watched)
+    convs = [
+        conv
+        for cid in watched
+        if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
+    ]
+    _, project_levels = (
+        _filter_project_session_grants(
+            user_id,
+            convs,
+            perms_by_conv,
+            user_is_admin,
+            permission_store,
+            conversation_store,
+        )
+        if permission_store is not None
+        else (set(), {})
+    )
+    if permission_store is not None:
+        convs = [
+            conv
+            for conv in convs
+            if conv.id in project_levels
+            or _permission_level_from_grants(
+                user_id, perms_by_conv.get(conv.id, []), user_is_admin
+            )
+            is not None
+        ]
+    if connection is not None and agent_scope_enabled(connection):
+        hidden = connection.app.state.agent_session_scope.hidden_ids(connection, convs)
+        convs = [conv for conv in convs if conv.id not in hidden]
+    return convs, perms_by_conv, user_is_admin, project_levels
+
+
 def _cursor_filter_digest(value: str | None) -> str | None:
     if value is None:
         return None
@@ -4734,45 +4785,9 @@ def register_core_routes(
         ]:
             # Keep the serial store reads on one thread and one checkout per engine.
             with shared_read_scope():
-                if permission_store is not None:
-                    perms_by_conv = permission_store.list_for_sessions(watched)
-                    user_is_admin = (
-                        permission_store.is_admin(user_id) if user_id is not None else False
-                    )
-                else:
-                    perms_by_conv = {}
-                    user_is_admin = False
-                by_id = conversation_store.get_conversations(watched)
-                convs = [
-                    conv
-                    for cid in watched
-                    if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
-                ]
-                _, project_levels = (
-                    _filter_project_session_grants(
-                        user_id,
-                        convs,
-                        perms_by_conv,
-                        user_is_admin,
-                        permission_store,
-                        conversation_store,
-                    )
-                    if permission_store is not None
-                    else (set(), {})
+                convs, perms_by_conv, user_is_admin, project_levels = _readable_watched_sessions(
+                    conversation_store, permission_store, watched, user_id, connection
                 )
-                if permission_store is not None:
-                    convs = [
-                        conv
-                        for conv in convs
-                        if conv.id in project_levels
-                        or _permission_level_from_grants(
-                            user_id, perms_by_conv.get(conv.id, []), user_is_admin
-                        )
-                        is not None
-                    ]
-                if connection is not None and agent_scope_enabled(connection):
-                    hidden = connection.app.state.agent_session_scope.hidden_ids(connection, convs)
-                    convs = [conv for conv in convs if conv.id not in hidden]
                 from omnigent.server.session_families import project_families
 
                 convs, family_info = (

@@ -11825,6 +11825,7 @@ async def _stream_live_events(
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
     viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
+    still_readable: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11896,6 +11897,9 @@ async def _stream_live_events(
     :param viewer_owns_session: Whether this viewer owns the session, asked at most
         once, when a browser action names its bound desktop. Only the owner sees that
         device; ``None`` shows it to no one.
+    :param still_readable: Whether the viewer may still read the session, asked before
+        an event at most once per session-updates rescan interval. A ``False`` ends the
+        stream without ``[DONE]``, so the reconnect gets the open check's 404.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11913,6 +11917,7 @@ async def _stream_live_events(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
     owns_session: bool | None = None
+    access_checked_at = time.monotonic() if still_readable is not None else 0.0
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11931,6 +11936,16 @@ async def _stream_live_events(
             )
         ) as live_events:
             async for event in live_events:
+                if still_readable is not None:
+                    from omnigent.server.routes import sessions as _facade
+
+                    # The session-updates stream's cadence; a lost read drops the
+                    # session there and ends this stream before the event.
+                    now = time.monotonic()
+                    if now - access_checked_at >= _facade._SESSION_UPDATES_RESCAN_INTERVAL_S:
+                        access_checked_at = now
+                        if not await still_readable():
+                            return
                 event_type = event.get("type")
                 if not isinstance(event_type, str):
                     raise ValueError(
