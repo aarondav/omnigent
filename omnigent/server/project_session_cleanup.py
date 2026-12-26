@@ -7,8 +7,8 @@ import hashlib
 import json
 import secrets
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
@@ -93,11 +93,17 @@ async def runner_binding_options(
 
 
 async def invalidate_cleared_runner_receipt(
-    conversation_store: ConversationStore, member: Conversation
+    factory: FactoryRuntime | None, conversation_store: ConversationStore, member: Conversation
 ) -> ClearedRunnerReceiptVoid | None:
-    if member.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY):
-        return await asyncio.to_thread(
-            conversation_store.invalidate_cleared_runner_receipt, member
+    """Void *member*'s receipt; with Factory off the store voids none, so nothing runs."""
+    if (
+        member.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        and factory is not None
+        and factory.may_be_enabled()
+    ):
+        return await await_receipt_void(
+            conversation_store,
+            asyncio.to_thread(conversation_store.invalidate_cleared_runner_receipt, member),
         )
     return None
 
@@ -114,6 +120,26 @@ async def restore_unlaunched_receipt(
         await asyncio.to_thread(
             conversation_store.restore_cleared_runner_receipt, voided, bind_refused=bind_refused
         )
+
+
+async def await_receipt_void(
+    conversation_store: ConversationStore,
+    voiding: Awaitable[ClearedRunnerReceiptVoid | None],
+) -> ClearedRunnerReceiptVoid | None:
+    """Hand *voiding*'s void to the caller, or withdraw it if the caller is cancelled first."""
+    work = asyncio.ensure_future(voiding)
+    try:
+        return await await_joined(work)
+    except asyncio.CancelledError:
+        # The caller never took the void, so nothing launched under it.
+        if not work.cancelled() and work.exception() is None:
+            with suppress(Exception):
+                await await_joined(
+                    restore_unlaunched_receipt(
+                        conversation_store, work.result(), (), bind_refused=True
+                    )
+                )
+        raise
 
 
 class UnlaunchedReceiptGuard:

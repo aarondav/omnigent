@@ -546,6 +546,8 @@ async def _answer_runner_status_then_wait_for_launch(
         "relaunch-snapshot-race",
         "split-relaunch-snapshot-race",
         "scheduled-incompatible",
+        "scheduled-cancel-race",
+        "scheduled-bind-fault",
         "revoid-race",
         "split-revoid-race",
         "receipt-recheck",
@@ -559,6 +561,9 @@ async def _answer_runner_status_then_wait_for_launch(
         "relaunch-cleanup-race",
         "wake-cleanup-race",
         "managed-relaunch-cleanup-race",
+        "host-cancel-race",
+        "wake-cancel-race",
+        "inline-bind-fault",
         "relaunch-bind-fault",
         "host-bind-fault",
         "wake-wait-timeout",
@@ -703,7 +708,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
                 await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                 await comm.wait()
                 return
-            if binding == "scheduled-incompatible":
+            if binding.startswith("scheduled-"):
                 from omnigent.runtime import get_agent_cache
                 from omnigent.server.scheduled import fire as fire_mod
                 from omnigent.server.scheduled.fire import FireDeps, build_run_now
@@ -711,19 +716,23 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     SqlAlchemyScheduledTaskStore,
                 )
 
-                # The fake host advertises no TCP egress, so admission refuses this agent.
-                route = {"name": "db", "host": "db.example.test", "port": 5432}
-                sandbox = {"type": "linux_bwrap", "tcp_egress": [route]}
-                tcp_agent = await create_test_agent(
-                    client,
-                    name="tcp-agent",
-                    terminals={
-                        "shell": {
-                            "command": "bash",
-                            "os_env": {"type": "caller_process", "sandbox": sandbox},
-                        }
-                    },
-                )
+                incompatible = binding == "scheduled-incompatible"
+                cancelled = binding == "scheduled-cancel-race"
+                task_agent = agent
+                if incompatible:
+                    # The fake host advertises no TCP egress, so admission refuses this agent.
+                    route = {"name": "db", "host": "db.example.test", "port": 5432}
+                    sandbox = {"type": "linux_bwrap", "tcp_egress": [route]}
+                    task_agent = await create_test_agent(
+                        client,
+                        name="tcp-agent",
+                        terminals={
+                            "shell": {
+                                "command": "bash",
+                                "os_env": {"type": "caller_process", "sandbox": sandbox},
+                            }
+                        },
+                    )
                 tasks = SqlAlchemyScheduledTaskStore(db_uri)
                 task = tasks.create(
                     uuid4().hex,
@@ -731,7 +740,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     "Run the checks",
                     "FREQ=DAILY",
                     None,
-                    tcp_agent["id"],
+                    task_agent["id"],
                     "UTC",
                     host_id=_HOST_ID,
                     workspace=_WORKSPACE,
@@ -751,20 +760,66 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     project_store=projects,
                     single_user_owner=None,
                 )
+                held, release = threading.Event(), threading.Event()
+
+                def hold_admission(_connection, _cursor, _statement, *_args):
+                    if not held.is_set() and (current_query_name() or "").endswith(
+                        "admit_runner_launch"
+                    ):
+                        # The fire is cancelled after its void, while its launch is admitted.
+                        held.set()
+                        assert release.wait(budget(10))
+
+                admitted_then_failed: list[str] = []
+
+                def fail_admitted_bind(_connection, _cursor, _statement, *_args):
+                    operation = current_query_name() or ""
+                    if operation.endswith("admit_runner_launch") and not admitted_then_failed:
+                        admitted_then_failed.append("admitted")
+                    elif admitted_then_failed == ["admitted"] and operation.endswith(
+                        ("set_runner_id", "replace_runner_id")
+                    ):
+                        # The fire's launch passed admission; its bind's write fails.
+                        admitted_then_failed.append("bind")
+                        raise RuntimeError("Binding storage unavailable")
+
+                hook = {
+                    "scheduled-cancel-race": ("after_cursor_execute", hold_admission),
+                    "scheduled-bind-fault": ("before_cursor_execute", fail_admitted_bind),
+                }.get(binding)
                 responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+                if hook is not None:
+                    sa.event.listen(store._engine, *hook)
                 try:
                     assert await build_run_now(deps)(0, task.id)
-                    await asyncio.wait_for(
-                        asyncio.gather(*fire_mod._PENDING_FIRES), timeout=budget(30)
-                    )
-                    (run,), _cursor = tasks.list_runs(task.id)
-                    assert (run.status, run.error_code) == ("failed", "launch_failed")
-                    assert "does not advertise TCP egress support" in caplog.text
+                    if cancelled:
+                        fires = list(fire_mod._PENDING_FIRES)
+                        assert await asyncio.to_thread(held.wait, budget(10))
+                        for fire in fires:
+                            fire.cancel()
+                        release.set()
+                        outcomes = await asyncio.wait_for(
+                            asyncio.gather(*fires, return_exceptions=True), timeout=budget(30)
+                        )
+                        assert all(isinstance(o, asyncio.CancelledError) for o in outcomes)
+                    else:
+                        await asyncio.wait_for(
+                            asyncio.gather(*fire_mod._PENDING_FIRES), timeout=budget(30)
+                        )
+                        (run,), _cursor = tasks.list_runs(task.id)
+                        assert (run.status, run.error_code) == ("failed", "launch_failed")
+                        if incompatible:
+                            assert "does not advertise TCP egress support" in caplog.text
+                        else:
+                            assert admitted_then_failed == ["admitted", "bind"]
                     (session_id,) = store.list_project_conversation_ids_page(project_id)
                     kept = store.get_conversation(session_id)
                     assert kept.host_id == _HOST_ID and kept.runner_id is None
                     assert has_cleared_runner_receipt(kept) and not responder.done()
                 finally:
+                    if hook is not None:
+                        sa.event.remove(store._engine, *hook)
+                    release.set()
                     responder.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await responder
@@ -992,6 +1047,75 @@ async def test_inline_launch_binds_runner_and_returns_host(
                         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                         await comm.wait()
                     return
+                if binding.endswith("-cancel-race"):
+                    from omnigent.server.routes import sessions as sessions_module
+
+                    held, release, closed = threading.Event(), threading.Event(), threading.Event()
+                    void_threads: list[int] = []
+
+                    def hold_void(_connection, _cursor, statement, *_args):
+                        if (
+                            not void_threads
+                            and (current_query_name() or "").endswith(
+                                "change_cleared_runner_receipt"
+                            )
+                            and statement.startswith(("INSERT INTO", "UPDATE"))
+                        ):
+                            # The void's write is in flight when its request is cancelled.
+                            void_threads.append(threading.get_ident())
+                            held.set()
+                            assert release.wait(budget(10))
+
+                    def note_void_closed(*_args):
+                        if release.is_set() and void_threads == [threading.get_ident()]:
+                            closed.set()
+
+                    responder = asyncio.create_task(
+                        _serve_one_launch(comm, launch_status="launched")
+                    )
+                    sa.event.listen(store._engine, "after_cursor_execute", hold_void)
+                    sa.event.listen(store._engine, "checkin", note_void_closed)
+                    try:
+                        attempt = asyncio.ensure_future(
+                            sessions_module._maybe_relaunch_managed_sandbox(
+                                session_id=created.id,
+                                conv=store.get_conversation(created.id),
+                                app_state=app.state,
+                                conversation_store=store,
+                            )
+                            if wake
+                            else client.post(
+                                f"/v1/hosts/{_HOST_ID}/runners",
+                                json={"session_id": created.id, "workspace": _WORKSPACE},
+                            )
+                        )
+                        assert await asyncio.to_thread(held.wait, budget(10))
+                        attempt.cancel()
+                        release.set()
+                        with pytest.raises(asyncio.CancelledError):
+                            await attempt
+                        # The void commits after the cancel; its token must not outlive it.
+                        assert await asyncio.to_thread(closed.wait, budget(10))
+                        current = store.get_conversation(created.id)
+                        assert current.runner_id is None and has_cleared_runner_receipt(current)
+                        assert not responder.done() and not woken
+                        cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                        assert cleaned.status_code == 200, cleaned.text
+                        deleted = await client.delete(
+                            f"/v1/projects/{project_id}",
+                            params={"require_session_cleanup": "true"},
+                        )
+                        assert deleted.status_code == 200, deleted.text
+                    finally:
+                        sa.event.remove(store._engine, "after_cursor_execute", hold_void)
+                        sa.event.remove(store._engine, "checkin", note_void_closed)
+                        release.set()
+                        responder.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await responder
+                        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                        await comm.wait()
+                    return
             if binding == "relaunch-snapshot-race":
                 from omnigent.server.routes._sessions.helpers import _relaunch_locks
                 from omnigent.server.routes.sessions import _launch_runner_on_host
@@ -1129,6 +1253,52 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     sa.event.remove(
                         store._engine, "before_cursor_execute", archive_before_admission
                     )
+                    responder.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await responder
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                return
+            if binding == "inline-bind-fault":
+                faulted: list[str] = []
+
+                def fail_inline_bind(_connection, _cursor, _statement, *_args):
+                    if not faulted and (current_query_name() or "").endswith("set_runner_id"):
+                        # The create's bind fails after admission voided its receipt.
+                        faulted.append("set_runner_id")
+                        raise RuntimeError("Binding storage unavailable")
+
+                responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+                sa.event.listen(store._engine, "before_cursor_execute", fail_inline_bind)
+                try:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                        base_url="http://test",
+                    ) as probe:
+                        failed = await probe.post(
+                            "/v1/sessions",
+                            json={
+                                "agent_id": agent["id"],
+                                "host_id": _HOST_ID,
+                                "project_id": project_id,
+                                "workspace": _WORKSPACE,
+                            },
+                        )
+                    assert failed.status_code == 500, failed.text
+                    assert faulted
+                    (session_id,) = store.list_project_conversation_ids_page(project_id)
+                    current = store.get_conversation(session_id)
+                    # No launch frame went out, so the failed bind gave the token back.
+                    assert current.runner_id is None and has_cleared_runner_receipt(current)
+                    assert not responder.done()
+                    cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                    assert cleaned.status_code == 200, cleaned.text
+                    deleted = await client.delete(
+                        f"/v1/projects/{project_id}", params={"require_session_cleanup": "true"}
+                    )
+                    assert deleted.status_code == 200, deleted.text
+                finally:
+                    sa.event.remove(store._engine, "before_cursor_execute", fail_inline_bind)
                     responder.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await responder

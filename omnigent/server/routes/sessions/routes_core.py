@@ -173,12 +173,12 @@ from omnigent.server.project_cleanup_walks import (
     discard_cleanup_walks,
 )
 from omnigent.server.project_session_cleanup import (
+    UnlaunchedReceiptGuard,
     _completion_certificate_value,
     factory_project_resolver,
     project_cleanup_available,
     project_fence_options,
     project_requires_session_cleanup,
-    restore_unlaunched_receipt,
     runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -2077,20 +2077,21 @@ def register_core_routes(
         voided = await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
-        # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
-        bound = await asyncio.to_thread(
-            conversation_store.set_runner_id,
-            session_id,
-            runner_id,
-            **binding_options,
-        )
-        if not bound:
-            # Refused before any launch frame, so this attempt's void launched nothing.
-            await restore_unlaunched_receipt(conversation_store, voided, (), bind_refused=True)
-            raise OmnigentError(
-                f"Session {session_id!r} already has a runner bound",
-                code=ErrorCode.CONFLICT,
+        # No exit before the bind sends a launch frame, so each gives back the attempt's token.
+        async with UnlaunchedReceiptGuard(conversation_store, voided) as unlaunched:
+            # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
+            bound = await asyncio.to_thread(
+                conversation_store.set_runner_id,
+                session_id,
+                runner_id,
+                **binding_options,
             )
+            if not bound:
+                raise OmnigentError(
+                    f"Session {session_id!r} already has a runner bound",
+                    code=ErrorCode.CONFLICT,
+                )
+            unlaunched.disarm()
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
         if profile_catalog is not None:
             try:

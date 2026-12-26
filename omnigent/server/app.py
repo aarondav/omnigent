@@ -4059,6 +4059,7 @@ def create_app(
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
     host_registry.launch_authorizer = _admit_host_launch
+    host_registry.launch_receipts = conversation_store
     app.state.agent_store = agent_store
     app.state.sandbox_config = sandbox_config
     app.state.branding_snapshot = branding_snapshot

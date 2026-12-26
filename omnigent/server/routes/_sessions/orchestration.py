@@ -250,6 +250,7 @@ from omnigent.server.project_session_cleanup import (
     DescendantStopRequired,
     HostUpgradeRequired,
     RunnerExitEvidenceUnavailable,
+    UnlaunchedReceiptGuard,
     _completion_certificate_value,
     _member_teardown_value,
     _stop_receipt_value,
@@ -7668,12 +7669,16 @@ async def _maybe_relaunch_managed_sandbox(
             # wake meanwhile; join it, even once it has finished, rather than start another.
             launch = watch.joinable()
             if launch is None:
-                voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
+                voided = await invalidate_cleared_runner_receipt(
+                    getattr(app_state, "factory", None), conversation_store, conv
+                )
                 launch = watch.joinable()
                 if launch is not None:
-                    # Joining launches nothing, so withdraw this request's token; the other
-                    # flight's own token keeps the receipt withdrawn while it may launch.
-                    await restore_unlaunched_receipt(conversation_store, voided, ())
+                    # Joining launches nothing, so withdraw this request's token even if archived;
+                    # any launch binds first, and its bind already settled every token.
+                    await restore_unlaunched_receipt(
+                        conversation_store, voided, (), bind_refused=True
+                    )
                     voided = None
     if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
@@ -7737,10 +7742,14 @@ async def _maybe_relaunch_managed_sandbox(
             )
             launch = watch.joinable()
             if launch is None:
-                voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
+                voided = await invalidate_cleared_runner_receipt(
+                    getattr(app_state, "factory", None), conversation_store, conv
+                )
                 launch = watch.joinable()
                 if launch is not None:
-                    await restore_unlaunched_receipt(conversation_store, voided, ())
+                    await restore_unlaunched_receipt(
+                        conversation_store, voided, (), bind_refused=True
+                    )
                     voided = None
         if launch is None:
             _kick_managed_wake(
@@ -8497,20 +8506,19 @@ async def _recover_side_chat_runner_via_source(
                     binding_options = await runner_binding_options(
                         getattr(app_state, "factory", None), side_chat
                     )
-                    voided = await invalidate_cleared_runner_receipt(conversation_store, side_chat)
-                    # Joining the source's runner launches nothing, and a refusal binds nothing.
-                    try:
-                        bound = await asyncio.to_thread(
+                    voided = await invalidate_cleared_runner_receipt(
+                        getattr(app_state, "factory", None), conversation_store, side_chat
+                    )
+                    # Joining the source's runner launches nothing, so any exit but a bind
+                    # gives the token back, even once cleanup archived the side chat.
+                    async with UnlaunchedReceiptGuard(conversation_store, voided) as unlaunched:
+                        if await asyncio.to_thread(
                             conversation_store.set_runner_id,
                             side_chat.id,
                             source.runner_id,
                             **binding_options,
-                        )
-                    except Exception:
-                        await restore_unlaunched_receipt(conversation_store, voided, ())
-                        raise
-                    if not bound:
-                        await restore_unlaunched_receipt(conversation_store, voided, ())
+                        ):
+                            unlaunched.disarm()
                     refreshed = await asyncio.to_thread(
                         conversation_store.get_conversation, side_chat.id
                     )

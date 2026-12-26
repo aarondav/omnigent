@@ -68,10 +68,11 @@ from omnigent.server.feature_flags import (
     McpDisabledServersGate,
     active_harnesses,
     factory_enabled,
+    factory_may_be_enabled,
 )
 
 if TYPE_CHECKING:
-    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid
+    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid, ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -836,6 +837,8 @@ class HostRegistry:
             ]
             | None
         ) = None
+        # Withdraws an admission's void when its caller is cancelled before taking it.
+        self.launch_receipts: ConversationStore | None = None
 
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""
@@ -1224,7 +1227,7 @@ class HostRegistry:
         """
         voided = None
         if self.launch_authorizer is not None:
-            voided = await asyncio.to_thread(
+            admission = asyncio.to_thread(
                 self.launch_authorizer,
                 conn.host_id,
                 session_id,
@@ -1233,6 +1236,13 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
+            receipts = self.launch_receipts
+            if receipts is not None and factory_may_be_enabled(self._feature_flags):
+                from omnigent.server.project_session_cleanup import await_receipt_void
+
+                voided = await await_receipt_void(receipts, admission)
+            else:
+                voided = await admission
         if (admitted := _admitted_launch_sessions.get()) is not None:
             admitted.add(session_id)
         return voided
