@@ -104,16 +104,16 @@ def _bound_designer(base_url: str, db_uri: str) -> tuple[str, str, str]:
     )
     identity.raise_for_status()
     identity_id = identity.json()["id"]
+    # Existing sessions cannot join a Factory project; new sessions start there.
     created = post_session_bundle(
-        httpx.post, f"{base_url}/v1/sessions", _build_hello_world_bundle(), timeout=30
+        httpx.post,
+        f"{base_url}/v1/sessions",
+        _build_hello_world_bundle(),
+        metadata={"project_id": project_id},
+        timeout=30,
     )
     created.raise_for_status()
     session_id = created.json()["session_id"]
-    httpx.patch(
-        f"{base_url}/v1/sessions/{session_id}",
-        json={"project_id": project_id},
-        timeout=30,
-    ).raise_for_status()
     # The role label and binding are server-owned, not writable through session PATCH.
     SqlAlchemyConversationStore(db_uri).set_labels(
         session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}

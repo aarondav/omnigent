@@ -7867,7 +7867,7 @@ def register_core_routes(
         else:
             fork_project_id = fork_resolution.project_id
             fork_project = fork_resolution.project
-            if fork_project is not None:
+            if fork_project is not None and factory_session_policy_enabled():
                 # Later Factory policy checks in this request reuse the row just read.
                 remember_session_policy_project(
                     conversation_store.storage_location, fork_project.id, fork_project
