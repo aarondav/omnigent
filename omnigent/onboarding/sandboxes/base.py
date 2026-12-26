@@ -768,8 +768,13 @@ class SandboxLifecycle(ABC):
         """
         Return whether the provider reports this sandbox as running.
 
-        Optional capability: ``None`` means the launcher cannot cheaply answer
-        and callers should preserve their existing liveness behavior.
+        Optional capability: inheriting this default means there is no status
+        hook, so automatic host wakes retain their existing resume behavior.
+        For resumes that restart the host process, coordination defers automatic
+        recovery when an overridden hook returns ``None`` or raises. ``True``
+        leaves the sandbox running, and ``False`` permits a restart. Automatic
+        wakes therefore do not repair a dead host process inside a running sandbox. Explicit repair
+        and host-preserving resumes retain their existing behavior.
 
         :param sandbox_id: The sandbox to inspect, e.g. ``"sb-a1b2c3"``.
         :returns: ``True`` when running, ``False`` when not running, or ``None``

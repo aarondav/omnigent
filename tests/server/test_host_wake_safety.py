@@ -18,6 +18,7 @@ from omnigent.db.db_models import SqlHost, workspace_scope
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.onboarding.sandboxes.base import RemoteCommandResult
 from omnigent.onboarding.sandboxes.types import RepoWorkspace
+from omnigent.runtime import session_stream
 from omnigent.server import feature_flags
 from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
 from omnigent.server.managed_hosts import (
@@ -27,11 +28,13 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
+    SandboxStageObserver,
     launch_managed_host,
     resume_managed_host,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _maybe_wake_stale_resumable_managed_sandbox,
+    _publish_sandbox_status,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore
@@ -39,7 +42,7 @@ from tests._helpers.statements import recorded_statements
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
 
-class _WakeProvider(FakeSandboxLauncher):
+class _WakeProviderBase(FakeSandboxLauncher):
     """Model provider state and host registration without provisioning external resources."""
 
     provider: ClassVar[str] = "example"
@@ -67,15 +70,6 @@ class _WakeProvider(FakeSandboxLauncher):
     def start_count(self) -> int:
         return len(self.host_starts)
 
-    def is_running(self, sandbox_id: str) -> bool | None:
-        self.status_entered.set()
-        if self.status_gate is not None:
-            assert self.status_gate.wait(10), "provider status was never released"
-        running = self.status_results.pop(0) if self.status_results else self.running
-        if isinstance(running, Exception):
-            raise running
-        return running
-
     def resume(self, sandbox_id: str) -> None:
         self.resume_entered.set()
         if self.resume_gate is not None:
@@ -91,6 +85,19 @@ class _WakeProvider(FakeSandboxLauncher):
         assert isinstance(settings, dict)
         self.keyed = settings.get("slice_key_enabled", False)
         return super().start_host(sandbox_id, host_config=host_config, **kwargs)
+
+
+class _WakeProvider(_WakeProviderBase):
+    """Expose scripted provider status separately from a provider without a hook."""
+
+    def is_running(self, sandbox_id: str) -> bool | None:
+        self.status_entered.set()
+        if self.status_gate is not None:
+            assert self.status_gate.wait(10), "provider status was never released"
+        running = self.status_results.pop(0) if self.status_results else self.running
+        if isinstance(running, Exception):
+            raise running
+        return running
 
 
 class _RepositoryProvider(_WakeProvider):
@@ -124,8 +131,8 @@ async def _launch(
     *,
     running: bool | Exception | None,
     keyed: bool = False,
-    provider_type: type[_WakeProvider] = _WakeProvider,
-) -> tuple[HostStore, _WakeProvider, ManagedSandboxDeployment, ManagedHostLaunch]:
+    provider_type: type[_WakeProviderBase] = _WakeProvider,
+) -> tuple[HostStore, _WakeProviderBase, ManagedSandboxDeployment, ManagedHostLaunch]:
     hosts = HostStore(db_uri)
     provider = provider_type(hosts, running)
     deployment = ManagedSandboxDeployment.single(
@@ -188,7 +195,7 @@ async def test_requestless_wake_preserves_a_running_host_with_a_stale_heartbeat(
 @pytest.mark.parametrize(
     "running",
     [None, RuntimeError("provider status unavailable")],
-    ids=["no-status-hook", "status-error"],
+    ids=["hook-unknown", "status-error"],
 )
 @pytest.mark.usefixtures("resume_features")
 async def test_requestless_resume_preserves_a_live_host_when_provider_status_is_unknown(
@@ -203,6 +210,31 @@ async def test_requestless_resume_preserves_a_live_host_when_provider_status_is_
     assert (provider.start_count, credential_survived) == (1, True), (
         "unknown provider status restarted a live host and replaced its credential"
     )
+
+
+@pytest.mark.usefixtures("resume_features")
+async def test_requestless_wake_resumes_a_stopped_provider_without_a_status_hook(
+    db_uri: str,
+) -> None:
+    """An absent optional status hook must not strand a stopped host."""
+    hosts, provider, deployment, launch = await _launch(
+        db_uri, running=None, provider_type=_WakeProviderBase
+    )
+    original = provider.host_starts[0].token
+    _age_heartbeat(db_uri, launch.host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+    state = SimpleNamespace(
+        host_store=hosts, sandbox_config=deployment, managed_launches=ManagedLaunchTracker()
+    )
+
+    await _maybe_wake_stale_resumable_managed_sandbox(
+        session_id=conv.id, conv=conv, app_state=state, conversation_store=conversations
+    )
+
+    credential_survived = hosts.resolve_launch_token(launch.host_id, original) is not None
+    assert (len(provider.resumed), provider.start_count, credential_survived) == (1, 2, False)
+    assert hosts.is_online(launch.host_id)
 
 
 @pytest.mark.parametrize(
@@ -343,13 +375,14 @@ async def test_automatic_wake_after_an_explicit_repair_gets_its_own_result(
     assert hosts.is_online(launch.host_id)
 
 
-@pytest.mark.parametrize("difference", ["session-and-repos", "session", "repos", "observer"])
+@pytest.mark.parametrize("difference", ["session-and-repos", "session", "repos"])
 @pytest.mark.usefixtures("resume_features")
 async def test_incompatible_session_work_is_delivered_after_the_active_resume(
     db_uri: str,
     tmp_path: Path,
     difference: str,
 ) -> None:
+    """Different sessions or repositories must retain their own setup and progress."""
     hosts, provider, deployment, launch = await _launch(
         db_uri,
         running=False,
@@ -388,7 +421,7 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
     tasks = [first]
     different_session = difference in {"session-and-repos", "session"}
     different_repos = difference in {"session-and-repos", "repos"}
-    own_stage = difference in {"session-and-repos", "observer"}
+    own_stage = difference == "session-and-repos"
     try:
         assert await asyncio.to_thread(provider.resume_entered.wait, 10)
         tasks.extend(
@@ -540,19 +573,46 @@ async def test_status_failure_during_revalidation_preserves_the_host(db_uri: str
 async def test_joining_an_automatic_resume_adds_no_sql(
     db_uri: str, single_flight: bool, resume_features: None
 ) -> None:
+    """Fresh session-scoped progress closures must still share a compatible resume."""
     if not single_flight:
         serve_feature_flags(lambda: FeatureFlags())
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+
+    def observer() -> SandboxStageObserver:
+        def on_stage(stage: str, details: str | None = None) -> None:
+            _publish_sandbox_status(conv.id, stage, details=details)
+
+        return on_stage
+
+    streams = [session_stream.subscribe(conv.id, ready_event={"type": "ready"}) for _ in range(2)]
+    for stream in streams:
+        assert await anext(stream) == {"type": "ready"}
     provider.resume_gate = threading.Event()
     first = asyncio.create_task(
-        resume_managed_host(launch.host_id, hosts, deployment, force=True, skip_if_running=True)
+        resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            session_id=conv.id,
+            force=True,
+            skip_if_running=True,
+            on_stage=observer(),
+        )
     )
     try:
         assert await asyncio.to_thread(provider.resume_entered.wait, 10)
         with recorded_statements(db_uri, own_work_only=True) as statements:
             second = asyncio.create_task(
                 resume_managed_host(
-                    launch.host_id, hosts, deployment, force=True, skip_if_running=True
+                    launch.host_id,
+                    hosts,
+                    deployment,
+                    session_id=conv.id,
+                    force=True,
+                    skip_if_running=True,
+                    on_stage=observer(),
                 )
             )
             await asyncio.sleep(0)
@@ -561,6 +621,16 @@ async def test_joining_an_automatic_resume_adds_no_sql(
     finally:
         provider.resume_gate.set()
         await first
+        session_stream.close(conv.id)
+        for stream in streams:
+            event = await asyncio.wait_for(anext(stream), timeout=2)
+            assert (event["type"], event["conversation_id"], event["stage"]) == (
+                "session.sandbox_status",
+                conv.id,
+                "starting",
+            )
+            async for _ in stream:
+                pass
 
     if single_flight:
         assert statements == []

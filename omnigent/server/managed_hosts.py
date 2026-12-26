@@ -5357,7 +5357,8 @@ class _HostResumeParameters:
     skip_if_running: bool
     session_id: str | None
     repos: tuple[RepoWorkspace, ...]
-    on_stage: SandboxStageObserver | None
+    # Each wake builds a closure publishing to the same session's progress stream.
+    on_stage: SandboxStageObserver | None = dataclass_field(compare=False)
     agent_name: str | None
     slice_key_enabled: bool
 
@@ -5440,17 +5441,21 @@ async def resume_managed_host(
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
         evidence that the tunnel is gone.
-    :param skip_if_running: An automatic wake may restart the host only once its
-        provider confirms the sandbox stopped. Running or unknown status leaves the
-        host and its credential alone, regardless of heartbeat freshness. Explicit
-        repair and host-preserving resumes retain their existing behavior. Ignored
-        while ``managed_resume_single_flight`` is off.
-    :param on_stage: Progress observer forwarded to the launcher's
+    :param skip_if_running: With a provider status hook, an automatic wake may restart
+        the host only once the provider confirms the sandbox stopped. Running or
+        unknown status leaves the host and its credential alone, regardless of
+        heartbeat freshness. A running sandbox with a dead host therefore needs
+        explicit repair. Providers without a status hook, explicit repair and
+        host-preserving resumes retain their existing behavior. Ignored while
+        ``managed_resume_single_flight`` is off.
+    :param on_stage: Session-scoped progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
         exactly like a fresh launch (:func:`_register_and_start_host`) — without it a
         wake shows a single frozen ``"provisioning"`` band for its whole
-        duration. ``None`` disables progress reporting.
+        duration. ``None`` disables progress reporting. With coordination enabled,
+        compatible callers use the winner's observer, which must publish to shared
+        session state.
     :param agent_name: Built-in agent classifier to re-stamp on the woken
         runner, or ``None`` to leave it unstamped. A wake rebuilds the runner
         from scratch, so the classifier is not carried over by the resume: the
@@ -5679,7 +5684,7 @@ async def _resume_managed_host(
             # Another replica may have woken the host before this claim.
             if not force and await asyncio.to_thread(host_store.is_online, host_id):
                 return
-            if skip_if_running:
+            if skip_if_running and type(launcher).is_running is not SandboxLifecycle.is_running:
                 running = await _provider_reports_running(launcher, host_id, sandbox_id)
                 if launcher.capabilities.resume_preserves_host:
                     leave_running = running is True and await asyncio.to_thread(
