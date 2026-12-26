@@ -158,6 +158,7 @@ from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
     PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+    PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -892,6 +893,33 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
 def _receipt_withdrawn(value: str | None) -> bool:
     """Whether a launch already withdrew the receipt, so only an explicit clear records it."""
     return value is not None and not is_live_cleared_runner_receipt(value)
+
+
+def _receipt_labels(session: Session, conversation_id: str, *, archived: bool) -> dict[str, str]:
+    """The receipt label, plus cleanup's certificate when an archived session is at stake."""
+    keys = (PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
+    if archived:
+        keys = (*keys, PROJECT_CLEANUP_COMPLETED_LABEL_KEY)
+    return _fetch_labels(session, conversation_id, keys=keys)
+
+
+def _factory_bind_allowed(
+    session: Session, conversation_id: str, *, launch_archived: bool
+) -> tuple[bool, str | None]:
+    """Whether a Factory launch may bind under the history lock, and the receipt it read."""
+    row = session.get(
+        SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
+    )
+    # Only an archive since the launch read the session, or cleanup's certificate, refuses it.
+    resumed = row is not None and row.archived and launch_archived
+    labels = _receipt_labels(session, conversation_id, archived=resumed)
+    receipt = labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+    allowed = (
+        row is not None
+        and (not row.archived or (resumed and PROJECT_CLEANUP_COMPLETED_LABEL_KEY not in labels))
+        and not is_live_cleared_runner_receipt(receipt)
+    )
+    return allowed, receipt
 
 
 def _settle_voided_receipt(session: Session, conversation_id: str, value: str | None) -> None:
@@ -9152,7 +9180,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row = labels.get(
                     SqlConversation, (current_workspace_id(), expected.id), with_for_update=True
                 )
-                if row is None or (row.archived and not bind_refused):
+                # A void taken while already archived saw no archive since.
+                if row is None or (row.archived and not bind_refused and not expected.archived):
                     return False
                 pending, live = voided_receipt_claims(
                     _fetch_labels(
@@ -9210,11 +9239,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row = labels.get(
                     SqlConversation, (current_workspace_id(), expected.id), with_for_update=True
                 )
-                if row is None or (clear and row.archived):
+                if row is None:
                     return None
-                previous = _fetch_labels(
-                    labels, expected.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
-                ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+                archived = clear and row.archived
+                stored = _receipt_labels(labels, expected.id, archived=archived)
+                # Cleanup's certificate keeps an archived session's receipt; its owner may resume.
+                if archived and PROJECT_CLEANUP_COMPLETED_LABEL_KEY in stored:
+                    return None
+                previous = stored.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
                 if not clear and not explicit_clear and _receipt_withdrawn(previous):
                     return None
                 if void_token is not None:
@@ -9270,22 +9302,20 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     @contextmanager
     def _runner_binding_scope(
-        self, metadata: Session, conversation_id: str, project_id: str | None
+        self,
+        metadata: Session,
+        conversation_id: str,
+        project_id: str | None,
+        launch: Conversation | None,
     ) -> Iterator[bool]:
         if project_id is None:
             yield True
             return
         with self._profile_label_session(metadata, operation="claim_factory_runner") as labels:
-            row = labels.get(
-                SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
-            )
-            receipt = _fetch_labels(
-                labels, conversation_id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
-            ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
-            allowed = (
-                row is not None
-                and not row.archived
-                and not is_live_cleared_runner_receipt(receipt)
+            allowed, receipt = _factory_bind_allowed(
+                labels,
+                conversation_id,
+                launch_archived=launch is not None and launch.archived,
             )
             yield allowed
             if allowed:
@@ -9353,7 +9383,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if expected_project_id is not None:
                 stmt = stmt.where(SqlConversationMetadata.project_id == expected_project_id)
             with self._runner_binding_scope(
-                session, conversation_id, expected_project_id
+                session, conversation_id, expected_project_id, launch_binding
             ) as allowed:
                 if not allowed:
                     return False
@@ -9712,7 +9742,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             with self._runner_binding_scope(
-                session, conversation_id, expected_project_id
+                session, conversation_id, expected_project_id, previous
             ) as allowed:
                 if not allowed:
                     raise ValueError(
@@ -10252,7 +10282,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "Bind the replacement session before detaching the managed runner"
                 )
             with self._runner_binding_scope(
-                session, conversation_id, expected_project_id
+                session, conversation_id, expected_project_id, launch_binding
             ) as allowed:
                 if not allowed:
                     raise ValueError(
@@ -10351,20 +10381,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
             with self._profile_label_session(session) as labels:
                 if expected_project_id is not None:
-                    row = labels.get(
-                        SqlConversation,
-                        (current_workspace_id(), conversation_id),
-                        with_for_update=True,
+                    allowed, receipt = _factory_bind_allowed(
+                        labels,
+                        conversation_id,
+                        launch_archived=launch_binding is not None and launch_binding.archived,
                     )
-                    receipt = _fetch_labels(
-                        labels, conversation_id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
-                    ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
-                    if (
-                        meta.project_id != expected_project_id
-                        or row is None
-                        or row.archived
-                        or is_live_cleared_runner_receipt(receipt)
-                    ):
+                    if meta.project_id != expected_project_id or not allowed:
                         raise ValueError("The session binding or archive state changed; retry")
                     if runner_id is not None:
                         _settle_voided_receipt(labels, conversation_id, receipt)
@@ -11941,6 +11963,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 fork_labels.update(extra_labels)
             # A continuation can retain placement, but it needs its own teardown proof.
             fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
+            fork_labels.pop(PROJECT_CLEANUP_COMPLETED_LABEL_KEY, None)
 
         def insert_ap(session: Session) -> SqlConversation:
             if (

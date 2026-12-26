@@ -39,6 +39,7 @@ from omnigent.server.session_orchestration import require_archive_outside_source
 from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+    PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     ClearedRunnerReceiptVoid,
     ConversationNotFoundError,
@@ -166,7 +167,7 @@ class UnlaunchedReceiptGuard:
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _MEMBER_TEARDOWN_LABEL = PROJECT_CLEANUP_MEMBER_LABEL_KEY
-_COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v2"
+_COMPLETION_CERTIFICATE_LABEL = PROJECT_CLEANUP_COMPLETED_LABEL_KEY
 CLEANUP_LABEL_KEYS = (
     *ROUTING_LABEL_KEYS,
     _COMPLETION_CERTIFICATE_LABEL,

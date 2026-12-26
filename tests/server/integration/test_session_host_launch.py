@@ -556,6 +556,10 @@ async def _answer_runner_status_then_wait_for_launch(
         "host-archived",
         "host-admission-archived",
         "inline-admission-archived",
+        "host-admission-certified",
+        "archived-resume",
+        "certified-resume",
+        "unlaunched-resume",
         "inline-cleanup-race",
         "host-cleanup-race",
         "relaunch-cleanup-race",
@@ -666,6 +670,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
             from omnigent.db.query_context import current_query_name
             from omnigent.stores.conversation_store import (
                 PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+                PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
                 has_cleared_runner_receipt,
             )
 
@@ -853,6 +858,103 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     workspace=_WORKSPACE,
                 )
                 assert has_cleared_runner_receipt(created) is factory_on
+                if binding.endswith("-resume"):
+                    from omnigent.runtime import set_runner_client
+                    from omnigent.server.routes import sessions as sessions_module
+
+                    if binding != "unlaunched-resume":
+                        responder = asyncio.create_task(
+                            _serve_one_launch(comm, launch_status="launched")
+                        )
+                        launched = await client.post(
+                            f"/v1/hosts/{_HOST_ID}/runners",
+                            json={"session_id": created.id, "workspace": _WORKSPACE},
+                        )
+                        assert launched.status_code == 200, launched.text
+                        await responder
+                    # The owner archives the session, and its runner stops.
+                    store.update_conversation(created.id, archived=True)
+                    certified = binding == "certified-resume"
+                    if certified:
+                        # Cleanup tore it down and certified it, but has not unfiled it yet.
+                        store.set_labels(created.id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: "1"})
+                    if binding == "unlaunched-resume":
+                        # A refused rotation gives back the void it took on the archived session.
+                        voided = store.invalidate_cleared_runner_receipt(
+                            store.get_conversation(created.id)
+                        )
+                        assert voided is not None and store.restore_cleared_runner_receipt(voided)
+                    stopped = store.get_conversation(created.id)
+                    set_runner_client(None)
+                    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+                    requests: list[httpx.Request] = []
+
+                    def accept(request: httpx.Request) -> httpx.Response:
+                        requests.append(request)
+                        return httpx.Response(
+                            202 if request.url.path.endswith("/events") else 200, json={}
+                        )
+
+                    async with httpx.AsyncClient(
+                        transport=httpx.MockTransport(accept), base_url="http://runner"
+                    ) as runner:
+
+                        async def resolve(
+                            sid: str, router: object, **kwargs: Any
+                        ) -> httpx.AsyncClient | None:
+                            conv = kwargs.get("conversation") or store.get_conversation(sid)
+                            return (
+                                runner if app.state.tunnel_registry.get(conv.runner_id) else None
+                            )
+
+                        monkeypatch.setattr(sessions_module, "_get_runner_client", resolve)
+                        monkeypatch.setattr(
+                            sessions_module, "_ensure_runner_relay_ready", AsyncMock()
+                        )
+                        responder = asyncio.create_task(
+                            _serve_one_launch(comm, launch_status="launched")
+                        )
+                        sent = asyncio.create_task(
+                            client.post(
+                                f"/v1/sessions/{created.id}/events",
+                                json={
+                                    "type": "message",
+                                    "data": {
+                                        "role": "user",
+                                        "content": [{"type": "input_text", "text": "resume"}],
+                                    },
+                                },
+                            )
+                        )
+                        try:
+                            if not certified:
+                                relaunch = await asyncio.wait_for(responder, timeout=budget(10))
+                                app.state.tunnel_registry.register(
+                                    token_bound_runner_id(relaunch.binding_token),
+                                    _NoopRunnerWS(),
+                                    _runner_hello(),
+                                )
+                            response = await asyncio.wait_for(sent, timeout=budget(10))
+                        finally:
+                            for task in (sent, responder):
+                                task.cancel()
+                            await asyncio.gather(sent, responder, return_exceptions=True)
+                    current = store.get_conversation(created.id)
+                    assert current.archived and current.project_id == project_id
+                    paths = [request.url.path for request in requests if request.method == "POST"]
+                    if certified:
+                        # The bind refuses it, so no launch frame goes out.
+                        assert response.status_code == 503, response.text
+                        assert "changed before the runner could start" in response.text
+                        assert current.runner_id == stopped.runner_id and paths == []
+                    else:
+                        # The admitted message relaunches the archived session, and its turn runs.
+                        assert response.status_code == 202, response.text
+                        assert current.runner_id == token_bound_runner_id(relaunch.binding_token)
+                        assert paths == ["/v1/sessions", f"/v1/sessions/{created.id}/events"]
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                    return
                 if binding in {"replace-receipt", "replace-disabled-receipt"}:
                     from tests._helpers.statements import recorded_statements
 
@@ -1157,11 +1259,13 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
                 return
-            if binding.endswith("-admission-archived"):
+            if binding.endswith(("-admission-archived", "-admission-certified")):
                 before: Conversation | None = None
                 frames: list[HostFrame] = []
                 if binding.startswith("host-"):
                     store.update_conversation(created.id, archived=True)
+                    if binding.endswith("-certified"):
+                        store.set_labels(created.id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: "1"})
                     before = store.get_conversation(created.id)
 
                 def archive_before_admission(_connection, _cursor, _statement, *_args):
@@ -1205,7 +1309,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
                             reply = HostLaunchRunnerResultFrame(
                                 request_id=frame.request_id,
                                 status="launched",
-                                runner_id="unexpected",
+                                runner_id=token_bound_runner_id(frame.binding_token),
                             )
                         else:
                             continue
@@ -1232,6 +1336,15 @@ async def test_inline_launch_binds_runner_and_returns_host(
                             )
                             url = "/v1/sessions"
                         refused = await probe.post(url, json=body)
+                    if binding == "host-admission-archived":
+                        # A launch on a session archived before it began proceeds as on main.
+                        assert refused.status_code == 200, refused.text
+                        (launch,) = [f for f in frames if isinstance(f, HostLaunchRunnerFrame)]
+                        current = store.get_conversation(created.id)
+                        assert current.archived and current.project_id == project_id
+                        assert current.runner_id == token_bound_runner_id(launch.binding_token)
+                        assert not any(isinstance(f, HostRemoveWorktreeFrame) for f in frames)
+                        return
                     assert refused.status_code == 409, refused.text
                     assert refused.json()["error"]["code"] == "conflict"
                     assert before is not None and has_cleared_runner_receipt(before)
