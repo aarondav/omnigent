@@ -4541,6 +4541,7 @@ async def test_run_managed_wake_forwards_recorded_repo(
         inference_snapshot=None,
         labels={MANAGED_REPO_LABEL_KEY: raw_repo} if raw_repo is not None else {},
         host_id="host_1",
+        project_id=None,
     )
     tracker = ManagedLaunchTracker()
     tracker.begin("conv_1")
@@ -4603,7 +4604,9 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
     tracker.begin("conv-wake")
     state = tracker.get("conv-wake")
     assert state is not None
-    conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
+    conv = SimpleNamespace(
+        inference_snapshot=None, labels={}, host_id=first.host_id, project_id=None
+    )
     conversations = SimpleNamespace(get_conversation=lambda _sid: conv)
     with pytest.raises(OmnigentError, match="still provisioning"):
         await _await_settled_managed_launch(state, conv, conversations)
