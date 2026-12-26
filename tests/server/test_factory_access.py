@@ -1256,6 +1256,63 @@ async def test_session_move_checks_missing_family_placements(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("direction", ["into", "out_of"])
+async def test_session_move_rechecks_factory_opt_in_inside_the_write(
+    runtime_init: None, db_uri: str, tmp_path: Path, direction: str
+) -> None:
+    """A project that opts in to Factory after the route's check still refuses the move."""
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    sessions = SqlAlchemyConversationStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    armed = False
+
+    def opt_in_after_route_check(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        nonlocal armed
+        # After the route's last Factory read, not its connection PRAGMAs, and before the write.
+        if (
+            armed
+            and statement.lstrip().upper().startswith("SELECT")
+            and (current_query_name() or "").endswith("select_projects_for_access")
+        ):
+            armed = False
+            _set_opt_in(db_uri, opted_in, enabled=True)
+
+    try:
+        async with _client(app) as client:
+            source_id, target_id = [
+                (await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)).json()[
+                    "id"
+                ]
+                for name in ("Source", "Target")
+            ]
+            opted_in = target_id if direction == "into" else source_id
+            session_id = _seed_session(db_uri, ALICE)
+            await _file(client, session_id, source_id)
+            armed = True
+            sa.event.listen(engine, "after_cursor_execute", opt_in_after_route_check)
+            try:
+                moved = await client.patch(
+                    f"/v1/sessions/{session_id}", json={"project_id": target_id}, headers=AS_ALICE
+                )
+            finally:
+                sa.event.remove(engine, "after_cursor_execute", opt_in_after_route_check)
+            assert not armed
+            assert moved.status_code == 403, moved.text
+            assert moved.json()["error"]["message"] == (
+                "Sessions cannot move into or out of a Factory project. "
+                "Create a new session in the project instead."
+            )
+            assert sessions.get_conversation(session_id).project_id == source_id
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 async def test_legacy_project_delete_refuses_remaining_members_without_changes(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:

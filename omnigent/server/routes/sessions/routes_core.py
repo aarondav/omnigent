@@ -6094,6 +6094,8 @@ def register_core_routes(
         # Validate membership and nesting before runner or session writes.
         family_placements: dict[str, str | None] | None = None
         protected_factory_project_ids: set[str] = set()
+        # Rechecks the stored setting under the membership write's project locks.
+        recheck_factory_project: Callable[[Project], bool] | None = None
         if set_project or family_pin_value is not None:
             members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
             if family_pin_value is not None and (conv is None or conv.family_id is None):
@@ -6145,6 +6147,7 @@ def register_core_routes(
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
                     target_factory = project_uses_factory(owned)
                 if factory_session_policy_enabled():
+                    recheck_factory_project = project_uses_factory
                     family_placements = await asyncio.to_thread(
                         conversation_store.get_session_family_placements, session_id
                     )
@@ -6968,6 +6971,7 @@ def register_core_routes(
                 body.project_id or None,
                 expected_family_placements=family_placements,
                 protected_project_ids=protected_factory_project_ids,
+                factory_project=recheck_factory_project,
             )
             if not filed:
                 raise _session_not_found()

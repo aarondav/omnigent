@@ -116,6 +116,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    Project,
     SessionPermission,
     SlashCommandData,
     parse_item_data,
@@ -4570,6 +4571,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_family_placements: Mapping[str, str | None] | None = None,
         protected_project_ids: Collection[str] | None = None,
         require_archived: bool = False,
+        factory_project: Callable[[Project], bool] | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -4583,6 +4585,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param expected_family_placements: Required family member and source placement snapshot.
         :param protected_project_ids: Projects that cannot be entered or left by this move.
         :param require_archived: Detach only if every member remains archived through commit.
+        :param factory_project: With *expected_family_placements*, rechecks each project the
+            move enters or leaves under its row lock; one it calls live refuses the move.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
@@ -4603,6 +4607,27 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         protected = set(protected_project_ids or ())
+
+        def lock_factory_projects(session: Session) -> None:
+            # Locks project rows by primary key before any family lock, the order the
+            # Factory settings writer uses, so a concurrent opt-in is seen or waits.
+            if factory_project is None or expected_family_placements is None:
+                return
+            moving = {
+                source_project_id
+                for source_project_id in expected_family_placements.values()
+                if source_project_id != project_id
+            }
+            if not moving:
+                return
+            from omnigent.stores.project_store.sqlalchemy_store import project_entity
+
+            for candidate in sorted(pid for pid in {*moving, project_id} if pid is not None):
+                row = session.get(
+                    SqlProject, (current_workspace_id(), candidate), with_for_update=True
+                )
+                if row is not None and factory_project(project_entity(row)):
+                    protected.add(candidate)
 
         def require_allowed_placements(placements: Mapping[str, str | None]) -> None:
             if any(
@@ -4659,6 +4684,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if family_id is None:
 
             def move_standalone(session: Session) -> bool:
+                lock_factory_projects(session)
                 if expected_family_placements is not None:
                     meta = session.get(
                         SqlConversationMetadata, (current_workspace_id(), conversation_id)
@@ -4770,6 +4796,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return count > 0
 
         def write(session: Session) -> bool:
+            lock_factory_projects(session)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
             with self._profile_label_session(

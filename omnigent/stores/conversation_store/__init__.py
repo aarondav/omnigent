@@ -18,6 +18,7 @@ from omnigent.entities import (
     ConversationItem,
     NewConversationItem,
     PagedList,
+    Project,
     SessionPermission,
 )
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
@@ -2430,6 +2431,7 @@ class ConversationStore(ABC):
         expected_family_placements: Mapping[str, str | None] | None = None,
         protected_project_ids: Collection[str] | None = None,
         require_archived: bool = False,
+        factory_project: Callable[[Project], bool] | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2443,6 +2445,8 @@ class ConversationStore(ABC):
         :param expected_family_placements: Required family member and source placement snapshot.
         :param protected_project_ids: Projects that cannot be entered or left by this move.
         :param require_archived: Detach only if every member remains archived through commit.
+        :param factory_project: With *expected_family_placements*, rechecks each project the
+            move enters or leaves under its row lock; one it calls live refuses the move.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
