@@ -359,6 +359,8 @@ class _Delivery:
     text: str
     worker: bool = True
     after: str | None = None
+    # Sent once this delivery is accepted; it never takes the event itself.
+    notice: _Delivery | None = None
 
 
 @dataclass(frozen=True)
@@ -377,18 +379,6 @@ class _Plan:
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
-
-
-def _with_notice(
-    tiers: Iterator[list[_Delivery] | None], notice: Callable[[Conversation], _Delivery]
-) -> Iterator[list[_Delivery] | None]:
-    """*tiers*, with *notice* naming the first session offered added to its tier."""
-    for tier in tiers:
-        if tier:
-            yield [*tier, notice(tier[0].session)]
-            yield from tiers
-            return
-        yield tier
 
 
 def _agent_authored(event: TicketEvent) -> bool:
@@ -1978,6 +1968,7 @@ class FactoryNotifications:
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             if not tier and not current:
                 continue
+            notices = {delivery.session.id: delivery.notice for delivery in tier}
             proposed: dict[str, Any] = {
                 "deliveries": [
                     {
@@ -2177,6 +2168,10 @@ class FactoryNotifications:
             if pending or current["hold"]:
                 return None
             if taken:
+                for session_id in taken:
+                    if (notice := notices.get(session_id)) is not None:
+                        stable_id = delivery_id(event, notice.session.id)
+                        await self._send_optional(event, notice, stable_id)
                 person = event.kind == "comment" and event.actor.session_id is None
                 worker = person and any(
                     item["worker"] and item["session"] in taken for item in current["deliveries"]
@@ -2970,25 +2965,23 @@ class FactoryNotifications:
             to_assignee.id if to_assignee is not None else None,
             *also_reviewing,
         }
+
+        def fallback(session: Conversation) -> _Delivery:
+            if worker_assignee is None or router is None:
+                return _Delivery(session, turn)
+            # Past the assignee, the router hears which session took the comment instead.
+            notice = relay_fallback_turn(ticket, author, session.id, author=kind)
+            return _Delivery(session, turn, notice=_Delivery(router, notice, False))
+
         tiers = self._worker_tiers(
             project,
             ticket,
             event,
             _commenters(comments),
             excluded,
-            lambda session: _Delivery(session, turn),
+            fallback,
         )
-        if worker_assignee is None:
-            return _Plan(tiers, relay=True)
         first = [[_Delivery(to_assignee, turn)]] if to_assignee is not None else []
-        if router is not None:
-            # Past the assignee, the router hears who got the comment instead.
-            tiers = _with_notice(
-                tiers,
-                lambda session: _Delivery(
-                    router, relay_fallback_turn(ticket, author, session.id, author=kind), False
-                ),
-            )
         return _Plan(chain(first, tiers), relay=True)
 
     def _reviewer_sessions(
@@ -3299,7 +3292,7 @@ class FactoryNotifications:
                 event, RELAY_LIMIT + AGENT_MENTION_LIMIT - 1
             ) or not await asyncio.to_thread(enabled):
                 break
-            taken = await self._send_mention(event, delivery, key)
+            taken = await self._send_optional(event, delivery, key)
             if taken == "cancelled":
                 break
             if taken:
@@ -3318,7 +3311,7 @@ class FactoryNotifications:
             return claimed, NOTIFICATION_QUEUED
         return claimed, result[1]
 
-    async def _send_mention(
+    async def _send_optional(
         self, event: TicketEvent, delivery: _Delivery, stable_id: str
     ) -> bool | Literal["cancelled"] | None:
         attempt = asyncio.create_task(

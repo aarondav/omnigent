@@ -2789,14 +2789,16 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         pytest.param(None, "designer", 27, id="no-assignee"),
         pytest.param("closed", "designer", 30, id="assignee-session-closed"),
         pytest.param("never-started", "designer", 27, id="assignee-without-session"),
+        pytest.param("never-started", None, 29, id="fallback-refuses"),
     ],
 )
 @pytest.mark.asyncio
 async def test_reviewer_comments_reach_the_assignee_first(
-    board: _Board, assignee: str | None, recipient: str, reads: int
+    board: _Board, assignee: str | None, recipient: str | None, reads: int
 ) -> None:
     """The Reviewer's comment reaches the assignee even when it isn't linked. When the assignee
-    can't take it, the linked commenter does and the router is told."""
+    can't take it, the linked commenter does and the router is told; if that refuses too, the
+    comment stays pending and the router hears nothing."""
     project = board.project()
     lead = board.lead(project)
     reviewer = board.role(project, "Reviewer")
@@ -2821,9 +2823,15 @@ async def test_reviewer_comments_reach_the_assignee_first(
         )
     await board.worker.run_pass()
     board.sent.turns.clear()
+    if recipient is None:
+        board.sent.refused.add(sessions["designer"])
     board.comment(project, ticket, "One blocking finding.", by=reviewer.active_session_id)
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await board.worker.run_pass()
+    if recipient is None:
+        assert board.sent.turns == [] and board.states(project, ticket)[-1] == NOTIFICATION_PENDING
+        _assert_mention_budget(board, statements, reads, 2)
+        return
     relay, *notices = board.sent.turns
     assert relay.session_id == sessions[recipient] and "One blocking finding." in relay.text
     if assignee in (None, "running"):
