@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 import threading
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -14,6 +16,8 @@ from sqlalchemy import update
 
 from omnigent.db.db_models import SqlHost, workspace_scope
 from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.onboarding.sandboxes.base import RemoteCommandResult
+from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from omnigent.server import feature_flags
 from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
 from omnigent.server.managed_hosts import (
@@ -57,6 +61,7 @@ class _WakeProvider(FakeSandboxLauncher):
         self.status_entered = threading.Event()
         self.status_gate: threading.Event | None = None
         self.status_results: list[bool | Exception | None] = []
+        self.resume_errors: list[Exception] = []
 
     @property
     def start_count(self) -> int:
@@ -75,6 +80,8 @@ class _WakeProvider(FakeSandboxLauncher):
         self.resume_entered.set()
         if self.resume_gate is not None:
             assert self.resume_gate.wait(10), "provider resume was never released"
+        if self.resume_errors:
+            raise self.resume_errors.pop(0)
         super().resume(sandbox_id)
 
     def start_host(
@@ -84,6 +91,21 @@ class _WakeProvider(FakeSandboxLauncher):
         assert isinstance(settings, dict)
         self.keyed = settings.get("slice_key_enabled", False)
         return super().start_host(sandbox_id, host_config=host_config, **kwargs)
+
+
+class _RepositoryProvider(_WakeProvider):
+    """Materialize fake remote clones on disk at the provider transport boundary."""
+
+    provider: ClassVar[str] = "agent_sandbox"
+
+    def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+        result = super().run(sandbox_id, command, check=check)
+        if command.startswith("git clone "):
+            parts = shlex.split(command)
+            destination = Path(parts[-1])
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / "source").write_text(parts[-2])
+        return result
 
 
 @pytest.fixture
@@ -98,10 +120,14 @@ def resume_features() -> Iterator[None]:
 
 
 async def _launch(
-    db_uri: str, *, running: bool | Exception | None, keyed: bool = False
+    db_uri: str,
+    *,
+    running: bool | Exception | None,
+    keyed: bool = False,
+    provider_type: type[_WakeProvider] = _WakeProvider,
 ) -> tuple[HostStore, _WakeProvider, ManagedSandboxDeployment, ManagedHostLaunch]:
     hosts = HostStore(db_uri)
-    provider = _WakeProvider(hosts, running)
+    provider = provider_type(hosts, running)
     deployment = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://server.example.com",
@@ -200,8 +226,202 @@ async def test_confirmed_stop_or_explicit_recovery_still_starts_the_host(
     assert hosts.is_online(launch.host_id)
 
 
+@pytest.mark.parametrize(
+    ("automatic_force", "repair_skip"),
+    [(True, False), (False, True)],
+    ids=["skip-intent", "force-intent"],
+)
+@pytest.mark.parametrize(
+    "cancelled", [None, 0, 1], ids=["all-wait", "initiator-cancelled", "waiter-cancelled"]
+)
+@pytest.mark.usefixtures("resume_features")
+async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
+    db_uri: str,
+    automatic_force: bool,
+    repair_skip: bool,
+    cancelled: int | None,
+) -> None:
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    _age_heartbeat(db_uri, launch.host_id)
+    provider.status_results = [None]
+    original = provider.host_starts[0].token
+    provider.status_gate = threading.Event()
+    automatic_state = ManagedLaunch(asyncio.Event())
+    repairs = [ManagedLaunch(asyncio.Event()) for _ in range(2)]
+    automatic = asyncio.create_task(
+        resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            force=automatic_force,
+            skip_if_running=True,
+            launch_state=automatic_state,
+        )
+    )
+    tasks = [automatic]
+    try:
+        assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        tasks.extend(
+            asyncio.create_task(
+                resume_managed_host(
+                    launch.host_id,
+                    hosts,
+                    deployment,
+                    force=True,
+                    skip_if_running=repair_skip,
+                    launch_state=state,
+                )
+            )
+            for state in repairs
+        )
+        await asyncio.sleep(0)
+        if cancelled is not None:
+            tasks[cancelled].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks[cancelled]
+    finally:
+        provider.status_gate.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert all(result is None for index, result in enumerate(results) if index != cancelled)
+    assert automatic_state.left_running_host
+    assert all(not state.left_running_host for state in repairs)
+    assert (len(provider.resumed), provider.start_count) == (1, 2)
+    assert hosts.resolve_launch_token(launch.host_id, original) is None
+
+
+@pytest.mark.parametrize("repair_fails", [False, True], ids=["repair-succeeds", "repair-fails"])
+@pytest.mark.usefixtures("resume_features")
+async def test_automatic_wake_after_an_explicit_repair_gets_its_own_result(
+    db_uri: str,
+    repair_fails: bool,
+) -> None:
+    hosts, provider, deployment, launch = await _launch(db_uri, running=not repair_fails)
+    if repair_fails:
+        provider.resume_errors = [RuntimeError("provider resume unavailable")]
+    provider.resume_gate = threading.Event()
+    repair_state = ManagedLaunch(asyncio.Event())
+    automatic_state = ManagedLaunch(asyncio.Event())
+    repair = asyncio.create_task(
+        resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            force=True,
+            launch_state=repair_state,
+        )
+    )
+    tasks = [repair]
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        tasks.append(
+            asyncio.create_task(
+                resume_managed_host(
+                    launch.host_id,
+                    hosts,
+                    deployment,
+                    force=True,
+                    skip_if_running=True,
+                    launch_state=automatic_state,
+                )
+            )
+        )
+        await asyncio.sleep(0)
+    finally:
+        provider.resume_gate.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    if repair_fails:
+        assert isinstance(results[0], HTTPException) and results[0].status_code == 502
+        assert "provider resume unavailable" in str(results[0].detail)
+    else:
+        assert results[0] is None
+    assert results[1] is None
+    assert (len(provider.resumed), provider.start_count) == (1, 2)
+    assert not repair_state.left_running_host
+    assert automatic_state.left_running_host is not repair_fails
+    assert hosts.is_online(launch.host_id)
+
+
+@pytest.mark.parametrize("difference", ["session-and-repos", "session", "repos", "observer"])
+@pytest.mark.usefixtures("resume_features")
+async def test_incompatible_session_work_is_delivered_after_the_active_resume(
+    db_uri: str,
+    tmp_path: Path,
+    difference: str,
+) -> None:
+    hosts, provider, deployment, launch = await _launch(
+        db_uri,
+        running=False,
+        provider_type=_RepositoryProvider,
+    )
+    provider._home = str(tmp_path)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sessions = [
+        conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+        for _ in range(2)
+    ]
+    repos = [
+        RepoWorkspace(f"https://git.example.com/{name}.git", None, name)
+        for name in ("first", "second")
+    ]
+    stages: list[list[str]] = [[], []]
+
+    def first_stage(stage: str, details: str | None = None) -> None:
+        stages[0].append(stage)
+
+    def second_stage(stage: str, details: str | None = None) -> None:
+        stages[1].append(stage)
+
+    provider.resume_gate = threading.Event()
+    first = asyncio.create_task(
+        resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            force=True,
+            session_id=sessions[0].id,
+            repos=[repos[0]],
+            on_stage=first_stage,
+        )
+    )
+    tasks = [first]
+    different_session = difference in {"session-and-repos", "session"}
+    different_repos = difference in {"session-and-repos", "repos"}
+    own_stage = difference in {"session-and-repos", "observer"}
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        tasks.extend(
+            asyncio.create_task(
+                resume_managed_host(
+                    launch.host_id,
+                    hosts,
+                    deployment,
+                    force=True,
+                    session_id=sessions[1 if different_session else 0].id,
+                    repos=[repos[1 if different_repos else 0]],
+                    on_stage=second_stage if own_stage else first_stage,
+                )
+            )
+            for _ in range(2)
+        )
+        await asyncio.sleep(0)
+    finally:
+        provider.resume_gate.set()
+        await asyncio.gather(*tasks)
+
+    assert (len(provider.resumed), provider.start_count) == (2, 3)
+    assert (tmp_path / "workspace" / "first" / "source").read_text() == repos[0].url
+    if different_repos:
+        assert (tmp_path / "workspace" / "second" / "source").read_text() == repos[1].url
+    if own_stage:
+        assert stages == [["cloning", "starting"], ["cloning", "starting"]]
+    else:
+        assert stages == [["cloning", "starting", "cloning", "starting"], []]
+
+
 @pytest.mark.parametrize("single_flight", [False, True], ids=["default", "lease-enabled"])
-async def test_overlapping_sessions_resume_their_shared_host_once(
+async def test_overlapping_compatible_wakes_resume_their_host_once(
     db_uri: str, single_flight: bool, resume_features: None
 ) -> None:
     if not single_flight:
@@ -210,19 +430,16 @@ async def test_overlapping_sessions_resume_their_shared_host_once(
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
     _age_heartbeat(db_uri, launch.host_id)
     conversations = SqlAlchemyConversationStore(db_uri)
-    siblings = [
-        conversations.create_conversation(
-            agent_id=None, host_id=launch.host_id, workspace=launch.workspace
-        )
-        for _ in range(2)
-    ]
+    session = conversations.create_conversation(
+        agent_id=None, host_id=launch.host_id, workspace=launch.workspace
+    )
     provider.resume_gate = threading.Event()
     first = asyncio.create_task(
         resume_managed_host(
             launch.host_id,
             hosts,
             deployment,
-            session_id=siblings[0].id,
+            session_id=session.id,
             force=True,
             skip_if_running=True,
         )
@@ -235,7 +452,7 @@ async def test_overlapping_sessions_resume_their_shared_host_once(
                 launch.host_id,
                 hosts,
                 deployment,
-                session_id=siblings[1].id,
+                session_id=session.id,
                 force=True,
                 skip_if_running=True,
             )

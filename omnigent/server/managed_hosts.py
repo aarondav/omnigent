@@ -5350,10 +5350,23 @@ def host_sandbox_is_running(
 _resume_locks: dict[str, asyncio.Lock] = {}
 
 
+@dataclass(frozen=True)
+class _HostResumeParameters:
+    config: ManagedSandboxDeployment
+    force: bool
+    skip_if_running: bool
+    session_id: str | None
+    repos: tuple[RepoWorkspace, ...]
+    on_stage: SandboxStageObserver | None
+    agent_name: str | None
+    slice_key_enabled: bool
+
+
 @dataclass
 class _HostResume:
     task: asyncio.Task[None]
     launch_state: ManagedLaunch
+    parameters: _HostResumeParameters
     waiters: int = 0
 
 
@@ -5397,8 +5410,9 @@ async def resume_managed_host(
     for the route path that has already proven this server process has no live
     host tunnel even though the cross-replica DB row is still fresh.
     Concurrent callers serialize on a per-host lock. With
-    ``managed_resume_single_flight`` on, local callers share one task and its
-    outcome, and that task claims the host's
+    ``managed_resume_single_flight`` on, local callers with matching intent and
+    session setup share one task and its outcome. Other callers wait for that
+    task before attempting their own resume. Each task claims the host's
     resume lease, which other replicas share. A caller that loses the claim
     waits for the host to heartbeat after the wake began and returns once it
     does, even a forced wake. If the host still hasn't heartbeated when that wait
@@ -5473,34 +5487,52 @@ async def resume_managed_host(
         return
 
     resumes = _resume_tasks
-    flight = resumes.get(host_id)
-    if flight is None or flight.task.done():
-        state = launch_state if launch_state is not None else ManagedLaunch(asyncio.Event())
-        task = asyncio.create_task(resume(launch_state=state), name=f"host-resume-{host_id}")
-        flight = _HostResume(task, state)
-        resumes[host_id] = flight
+    parameters = _HostResumeParameters(
+        config,
+        force,
+        skip_if_running,
+        session_id,
+        tuple(repos),
+        on_stage,
+        agent_name,
+        slice_key_enabled,
+    )
 
-        def forget(done: asyncio.Task[None]) -> None:
-            if resumes.get(host_id) is flight:
-                resumes.pop(host_id, None)
-            if not done.cancelled():
-                done.exception()
+    def forget(done: asyncio.Task[None]) -> None:
+        active = resumes.get(host_id)
+        if active is not None and active.task is done:
+            resumes.pop(host_id, None)
+        if not done.cancelled():
+            done.exception()
 
-        task.add_done_callback(forget)
-    flight.waiters += 1
-    try:
-        await asyncio.shield(flight.task)
-    finally:
-        flight.waiters -= 1
-        if flight.waiters == 0 and not flight.task.done():
-            # With no remaining callers, retain the existing cancellation/drain semantics.
-            if resumes.get(host_id) is flight:
-                resumes.pop(host_id, None)
-            flight.task.cancel()
-            with suppress(Exception, asyncio.CancelledError):
-                await await_cleanup_task(flight.task)
-        if launch_state is not None:
-            launch_state.left_running_host = flight.launch_state.left_running_host
+    while managed_resume_single_flight_enabled():
+        flight = resumes.get(host_id)
+        if flight is None or flight.task.done():
+            state = launch_state if launch_state is not None else ManagedLaunch(asyncio.Event())
+            task = asyncio.create_task(resume(launch_state=state), name=f"host-resume-{host_id}")
+            flight = _HostResume(task, state, parameters)
+            resumes[host_id] = flight
+            task.add_done_callback(forget)
+        compatible = flight.parameters == parameters
+        flight.waiters += 1
+        try:
+            if compatible:
+                await asyncio.shield(flight.task)
+                return
+            # An unrelated attempt's failure or deferral must not consume this intent.
+            await asyncio.shield(asyncio.gather(flight.task, return_exceptions=True))
+        finally:
+            flight.waiters -= 1
+            if flight.waiters == 0 and not flight.task.done():
+                # With no remaining callers, retain the existing cancellation/drain semantics.
+                if resumes.get(host_id) is flight:
+                    resumes.pop(host_id, None)
+                flight.task.cancel()
+                with suppress(Exception, asyncio.CancelledError):
+                    await await_cleanup_task(flight.task)
+            if compatible and launch_state is not None:
+                launch_state.left_running_host = flight.launch_state.left_running_host
+    await resume(launch_state=launch_state)
 
 
 async def _resume_managed_host(
