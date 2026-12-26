@@ -9,15 +9,17 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import update
 
-from omnigent.db.db_models import SqlHost
+from omnigent.db.db_models import SqlHost, workspace_scope
 from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.server import feature_flags
 from omnigent.server.feature_flags import Feature, FeatureFlags, serve_feature_flags
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
+    ManagedLaunch,
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
@@ -29,6 +31,7 @@ from omnigent.server.routes._sessions.orchestration import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
 
@@ -51,15 +54,22 @@ class _WakeProvider(FakeSandboxLauncher):
         self.keyed = False
         self.resume_entered = threading.Event()
         self.resume_gate: threading.Event | None = None
+        self.status_entered = threading.Event()
+        self.status_gate: threading.Event | None = None
+        self.status_results: list[bool | Exception | None] = []
 
     @property
     def start_count(self) -> int:
         return len(self.host_starts)
 
     def is_running(self, sandbox_id: str) -> bool | None:
-        if isinstance(self.running, Exception):
-            raise self.running
-        return self.running
+        self.status_entered.set()
+        if self.status_gate is not None:
+            assert self.status_gate.wait(10), "provider status was never released"
+        running = self.status_results.pop(0) if self.status_results else self.running
+        if isinstance(running, Exception):
+            raise running
+        return running
 
     def resume(self, sandbox_id: str) -> None:
         self.resume_entered.set()
@@ -119,10 +129,14 @@ def _age_heartbeat(db_uri: str, host_id: str) -> None:
         )
 
 
-@pytest.mark.usefixtures("resume_features")
+@pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
 async def test_requestless_wake_preserves_a_running_host_with_a_stale_heartbeat(
     db_uri: str,
+    single_flight: bool,
+    resume_features: None,
 ) -> None:
+    if not single_flight:
+        serve_feature_flags(lambda: FeatureFlags())
     hosts, provider, deployment, launch = await _launch(db_uri, running=True)
     original = provider.host_starts[0].token
     _age_heartbeat(db_uri, launch.host_id)
@@ -140,8 +154,8 @@ async def test_requestless_wake_preserves_a_running_host_with_a_stale_heartbeat(
     )
 
     credential_survived = hosts.resolve_launch_token(launch.host_id, original) is not None
-    assert (provider.start_count, credential_survived) == (1, True), (
-        "background wake restarted a running host and replaced its credential"
+    assert (provider.start_count, credential_survived) == (
+        (1, True) if single_flight else (2, False)
     )
 
 
@@ -231,12 +245,153 @@ async def test_overlapping_sessions_resume_their_shared_host_once(
         provider.resume_gate.set()
         await asyncio.gather(first, *([second] if second is not None else []))
 
-    assert (len(provider.resumed), provider.start_count) == (1, 2), (
-        "queued sibling resumed and restarted the same host again"
-    )
+    assert (len(provider.resumed), provider.start_count) == ((1, 2) if single_flight else (2, 3))
     assert hosts.is_online(launch.host_id)
 
 
+@pytest.mark.parametrize("outcome", ["resumed", "failed", "running", "unknown"])
+@pytest.mark.parametrize("cancelled", [0, 1], ids=["initiator-cancelled", "joiner-cancelled"])
+@pytest.mark.usefixtures("resume_features")
+async def test_shared_resume_survives_one_callers_cancellation_and_allows_later_wakes(
+    db_uri: str, outcome: str, cancelled: int
+) -> None:
+    status = True if outcome == "running" else None if outcome == "unknown" else False
+    hosts, provider, deployment, launch = await _launch(db_uri, running=status)
+    provider.fail_on_resume = outcome == "failed"
+    provider.status_gate = threading.Event()
+    states = [ManagedLaunch(asyncio.Event()) for _ in range(3)]
+
+    async def wake(state: ManagedLaunch) -> None:
+        await resume_managed_host(
+            launch.host_id,
+            hosts,
+            deployment,
+            force=True,
+            skip_if_running=True,
+            launch_state=state,
+        )
+
+    tasks = [asyncio.create_task(wake(states[0]))]
+    try:
+        assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        tasks.extend(asyncio.create_task(wake(state)) for state in states[1:])
+        await asyncio.sleep(0)
+        tasks[cancelled].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[cancelled]
+    finally:
+        provider.status_gate.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    survivors = [index for index in range(3) if index != cancelled]
+    for index in survivors:
+        if outcome == "failed":
+            error = results[index]
+            assert isinstance(error, HTTPException) and error.status_code == 502
+            assert "simulated provider resume failure" in str(error.detail)
+        else:
+            assert results[index] is None
+        assert states[index].left_running_host is (outcome in {"running", "unknown"})
+    assert provider.start_count == (2 if outcome == "resumed" else 1)
+    provider.running = False
+    provider.fail_on_resume = False
+    await wake(ManagedLaunch(asyncio.Event()))
+    assert provider.start_count == (3 if outcome == "resumed" else 2)
+
+
+@pytest.mark.usefixtures("resume_features")
+async def test_status_failure_during_revalidation_preserves_the_host(db_uri: str) -> None:
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    original = provider.host_starts[0].token
+    provider.status_results = [False, RuntimeError("provider status unavailable")]
+    _age_heartbeat(db_uri, launch.host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(host_id=launch.host_id, workspace=launch.workspace)
+    state = SimpleNamespace(
+        host_store=hosts, sandbox_config=deployment, managed_launches=ManagedLaunchTracker()
+    )
+
+    await _maybe_wake_stale_resumable_managed_sandbox(
+        session_id=conv.id, conv=conv, app_state=state, conversation_store=conversations
+    )
+
+    assert provider.start_count == 1
+    assert hosts.resolve_launch_token(launch.host_id, original) is not None
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
+async def test_joining_an_automatic_resume_adds_no_sql(
+    db_uri: str, single_flight: bool, resume_features: None
+) -> None:
+    if not single_flight:
+        serve_feature_flags(lambda: FeatureFlags())
+    hosts, provider, deployment, launch = await _launch(db_uri, running=False)
+    provider.resume_gate = threading.Event()
+    first = asyncio.create_task(
+        resume_managed_host(launch.host_id, hosts, deployment, force=True, skip_if_running=True)
+    )
+    try:
+        assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            second = asyncio.create_task(
+                resume_managed_host(
+                    launch.host_id, hosts, deployment, force=True, skip_if_running=True
+                )
+            )
+            await asyncio.sleep(0)
+            provider.resume_gate.set()
+            await second
+    finally:
+        provider.resume_gate.set()
+        await first
+
+    if single_flight:
+        assert statements == []
+        assert provider.start_count == 2
+    else:
+        assert statements
+        assert not any("preferences" in statement for statement in statements)
+        assert provider.start_count == 3
+
+
+@pytest.mark.usefixtures("resume_features")
+async def test_same_host_id_in_another_workspace_does_not_share_the_resume(db_uri: str) -> None:
+    with workspace_scope(11):
+        hosts, provider, deployment, launch = await _launch(db_uri, running=False, keyed=True)
+        provider.status_gate = threading.Event()
+        first = asyncio.create_task(
+            resume_managed_host(
+                launch.host_id, hosts, deployment, force=True, skip_if_running=True
+            )
+        )
+    try:
+        assert await asyncio.to_thread(provider.status_entered.wait, 10)
+        with workspace_scope(22):
+            other_hosts, other, other_config, other_launch = await _launch(
+                db_uri, running=False, keyed=True
+            )
+            second = asyncio.create_task(
+                resume_managed_host(
+                    other_launch.host_id,
+                    other_hosts,
+                    other_config,
+                    force=True,
+                    skip_if_running=True,
+                )
+            )
+            await asyncio.sleep(0)
+            provider.status_gate.set()
+            await second
+            assert other.start_count == 2
+    finally:
+        provider.status_gate.set()
+        await first
+    with workspace_scope(11):
+        assert provider.start_count == 2
+        assert hosts.is_online(launch.host_id)
+
+
+@pytest.mark.xfail(strict=True, reason="needs persisted host routing mode (schema PR)")
 @pytest.mark.parametrize("keyed", [False, True], ids=["default-route", "host-route"])
 @pytest.mark.usefixtures("resume_features")
 async def test_wake_keeps_the_hosts_launch_route_despite_sibling_labels(
