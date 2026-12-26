@@ -1365,12 +1365,14 @@ def register_core_routes(
         state: Any,
         workspace: str | None,
         project_id: str | None,
+        actor_id: str | None,
     ) -> None:
         """Give *target_id*, a session created with no grants, *source_id*'s allowed grants.
 
         :param state: ``app.state``, whose sharing policy each copied grant must pass.
         :param workspace: The session's working directory, for the sharing mode's checks.
         :param project_id: The source's project; a live Factory project copies only the owner.
+        :param actor_id: The caller, whose own flag decides whether *project_id* is read.
         """
         if permission_store is None:
             return
@@ -1379,6 +1381,9 @@ def register_core_routes(
             kept = drop_disallowed_continuation_grants(
                 state, grants, load_workspace=lambda: workspace
             )
+            # Filed in the project, a continuation means the caller owns it; flag off copies all.
+            if not factory_session_policy_enabled_for(actor_id):
+                return kept
             return drop_factory_session_grants(
                 conversation_store.storage_location, project_id, kept
             )
@@ -8124,7 +8129,8 @@ def register_core_routes(
             # open it before it is shared as the source is.
             def grant_continuation(grants: dict[str, int]) -> None:
                 # A live Factory source's project ACL, not its session grants, shares the fork.
-                if factory_session_policy_enabled() and any(
+                # Filed in the project, a fork means the caller owns it; flag off copies all.
+                if factory_session_policy_enabled_for(user_id) and any(
                     level != LEVEL_OWNER for level in grants.values()
                 ):
                     root = session_access_roots(conversation_store, [source]).get(source.id)
@@ -8834,7 +8840,12 @@ def register_core_routes(
                     # does (no creation default was applied), less any grant the
                     # sharing policy now refuses.
                     await _copy_session_grants(
-                        source.id, fork.id, request.app.state, fork.workspace, source.project_id
+                        source.id,
+                        fork.id,
+                        request.app.state,
+                        fork.workspace,
+                        source.project_id,
+                        user_id,
                     )
                     # Created with no grants of its own, the fork is the caller's
                     # only through the copy: a source deleted meanwhile had none.

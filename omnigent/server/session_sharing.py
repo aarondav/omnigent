@@ -144,6 +144,15 @@ def session_policy_project(
         return reads.projects[key]
 
 
+def read_session_policy_project(storage_location: str, project_id: str) -> Project | None:
+    """The row an earlier policy check in this operation read, without a store read."""
+    reads = _project_policy_reads.get()
+    if reads is None:
+        return None
+    with reads.lock:
+        return reads.projects.get((storage_location, current_workspace_id(), project_id))
+
+
 def remember_session_policy_project(
     storage_location: str, project_id: str, project: Project | None
 ) -> None:

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -35,7 +36,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     SharingMode,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes.projects import (
@@ -212,6 +213,26 @@ def _statements(db_uri: str) -> Iterator[list[tuple[str | None, str]]]:
 async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
     response = await client.get(f"/v1/sessions/{session_id}", headers=AS_BOB)
     return response.json()["permission_level"] if response.status_code == 200 else None
+
+
+@dataclass(frozen=True)
+class _FactoryFor(FeatureFlags):
+    """The deployment's Factory gate on, with the flag live only for *users*."""
+
+    users: frozenset[str] = frozenset()
+
+    def enabled(self, feature: Feature) -> bool:
+        return self.enabled_for(feature, current_user_id())
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY:
+            return user_id in self.users
+        return feature in self.enabled_features
+
+
+def _factory_for(users: set[str], features: str = "") -> FeatureFlags:
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    return _FactoryFor(enabled_features=flags.enabled_features, users=frozenset(users))
 
 
 @pytest.mark.asyncio
@@ -409,31 +430,50 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
-async def test_revoked_viewers_stream_ends_only_while_factory_may_be_on(
+@pytest.mark.parametrize(
+    ("factory_users", "filed", "ends"),
+    [
+        ({ALICE}, True, True),
+        (set(), True, False),
+        ({ALICE, BOB}, False, False),
+        (None, False, False),
+    ],
+    ids=["owner-on", "everyone-off", "unfiled", "factory-off"],
+)
+async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    factory_on: bool,
+    factory_users: set[str] | None,
+    filed: bool,
+    ends: bool,
 ) -> None:
-    """With Factory on, a revoked viewer's stream ends at its next event; off, it keeps going."""
+    """While the project owner has Factory, a revoked viewer's stream ends at its next event.
+
+    Bob's own flag is off there. Otherwise, as on main, the stream keeps going and reads nothing.
+    """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
     from tests.server.helpers import start_session_stream_collector
 
     # Recheck before every event, not after the session-updates interval.
     monkeypatch.setattr(sessions_module, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.0)
-    app, _ = _app(db_uri, tmp_path, "factory" if factory_on else "")
+    app, _ = _app(db_uri, tmp_path, "" if factory_users is None else _factory_for(factory_users))
     try:
         async with _client(app) as client:
             session_id = _seed_session(db_uri, ALICE)
-            shared = await client.put(
-                f"/v1/sessions/{session_id}/permissions",
-                json={"user_id": BOB, "level": LEVEL_READ},
-                headers=AS_ALICE,
-            )
-            assert shared.status_code == 200, shared.text
+            project_id = ""
+            if filed:
+                project_id = (
+                    await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+                ).json()["id"]
+                await _file(client, session_id, project_id)
+                _set_opt_in(db_uri, project_id, enabled=True)
+            if ends:
+                _shares(db_uri, project_id, LEVEL_READ)
+            else:
+                app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
             event = {"type": "session.status", "conversation_id": session_id, "status": "running"}
             collector = await start_session_stream_collector(session_id)
             task = asyncio.create_task(
@@ -441,23 +481,26 @@ async def test_revoked_viewers_stream_ends_only_while_factory_may_be_on(
             )
             try:
                 assert [v["user_id"] for v in (await collector.next_event())["viewers"]] == [BOB]
-                revoked = await client.delete(
-                    f"/v1/sessions/{session_id}/permissions/{BOB}", headers=AS_ALICE
-                )
-                assert revoked.status_code == 204, revoked.text
+                if ends:
+                    _shares(db_uri, project_id, None)
+                else:
+                    app.state.permission_store.revoke(BOB, session_id)
                 # One published before the stream subscribes is not seen, so keep publishing.
-                for _ in range(200 if factory_on else 50):
-                    session_stream.publish(session_id, event)
-                    if task.done():
-                        break
-                    await asyncio.sleep(0.01)
-                if factory_on:
+                with recorded_statements(db_uri) as statements:
+                    for _ in range(200 if ends else 50):
+                        session_stream.publish(session_id, event)
+                        if task.done():
+                            break
+                        await asyncio.sleep(0.01)
+                if ends:
                     response = await asyncio.wait_for(task, 2.0)
                     assert '"session.status"' not in response.text, response.text
                     assert "[DONE]" not in response.text
                 else:
                     # As on main: an open stream outlives a plain share revoke.
                     assert not task.done()
+                    # No access read per event; the open's own snapshot may still be running.
+                    assert not [sql for sql in statements if "session_permissions" in sql]
                     for _ in range(200):
                         session_stream.close(session_id)
                         if task.done():
@@ -1549,7 +1592,11 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
+@pytest.mark.parametrize(
+    ("factory", "actor"),
+    [("on", ALICE), ("off", ALICE), ("everyone-off", BOB)],
+    ids=["factory-on", "factory-off", "everyone-off-collaborator"],
+)
 @pytest.mark.parametrize("path", ["clear", "rewind", "fork"])
 async def test_continuations_copy_session_grants_only_outside_a_live_factory_project(
     runtime_init: None,
@@ -1557,12 +1604,14 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     path: str,
-    factory_on: bool,
+    factory: str,
+    actor: str,
 ) -> None:
     """A continuation of a live Factory session copies only the owner's grant.
 
-    Bob's ignored session grant stays behind and the project's Edit still reaches the new
-    session. With Factory off, his grant is copied, as on main.
+    The other user's ignored session grant stays behind and the project's Edit still reaches
+    the new session. With Factory off, the grant is copied, as on main. So it is with everyone's
+    flag off for a collaborator's continuation, which leaves the project unread.
     """
     from tests.server.integration._session_continuation import (
         continue_session,
@@ -1571,41 +1620,55 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
         resolve_harness_as,
     )
 
-    features = "terminal_rewind_continuation" + (",factory" if factory_on else "")
-    app, _ = _app(db_uri, tmp_path, features)
+    features = "terminal_rewind_continuation" + (",factory" if factory == "on" else "")
+    app, _ = _app(
+        db_uri, tmp_path, _factory_for(set(), features) if factory == "everyone-off" else features
+    )
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
+    grantee = BOB if actor == ALICE else ALICE
+    headers = {"X-Forwarded-Email": actor}
     resolve_harness_as(monkeypatch, "claude-sdk")
     async with _client(app) as client, install_live_runner(app, monkeypatch):
         placed = {} if path != "fork" else {"host": False, "runner_id": None}
-        source_id = await create_placed_session(client, store, user=ALICE, **placed)
+        source_id = await create_placed_session(client, store, user=actor, **placed)
         project_id = (
             await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
         ).json()["id"]
-        await _file(client, source_id, project_id)
+        if actor == ALICE:
+            await _file(client, source_id, project_id)
+        else:
+            # Filed by its agent, a collaborator's session can sit in another's project.
+            store.set_conversation_project(source_id, project_id)
         _set_opt_in(db_uri, project_id, enabled=True)
         _shares(db_uri, project_id, LEVEL_EDIT)
-        permissions.grant(BOB, source_id, LEVEL_READ)
+        permissions.grant(grantee, source_id, LEVEL_READ)
 
-        if path == "fork":
-            continued = await client.post(
-                f"/v1/sessions/{source_id}/fork",
-                json={"up_to_response_id": "resp_1", "continuation": True},
-                headers=AS_ALICE,
-            )
-            assert continued.status_code == 201, continued.text
-            new_id = continued.json()["id"]
-        else:
-            continued = await continue_session(client, store, source_id, path, AS_ALICE)
-            assert continued.is_success, continued.text
-            new_id = continued.json()["session_id"]
+        with _statements(db_uri) as statements:
+            if path == "fork":
+                continued = await client.post(
+                    f"/v1/sessions/{source_id}/fork",
+                    json={"up_to_response_id": "resp_1", "continuation": True},
+                    headers=headers,
+                )
+                assert continued.status_code == 201, continued.text
+                new_id = continued.json()["id"]
+            else:
+                continued = await continue_session(client, store, source_id, path, headers)
+                assert continued.is_success, continued.text
+                new_id = continued.json()["session_id"]
 
-        assert store.get_conversation(new_id).project_id == project_id
-        copied = permissions.get(BOB, new_id)
-        assert (copied.level if copied else None) == (None if factory_on else LEVEL_READ)
-        owner = permissions.get(ALICE, new_id)
+        # Main's reads: only the fork's own project lookup.
+        assert not [n for n, _ in statements if n and n.endswith("select_projects_for_access")]
+        assert store.get_conversation(new_id).project_id == (
+            project_id if actor == ALICE else None
+        )
+        copied = permissions.get(grantee, new_id)
+        assert (copied.level if copied else None) == (None if factory == "on" else LEVEL_READ)
+        owner = permissions.get(actor, new_id)
         assert owner is not None and owner.level == LEVEL_OWNER
-        assert await _level(client, new_id) == (LEVEL_EDIT if factory_on else LEVEL_READ)
+        if actor == ALICE:
+            assert await _level(client, new_id) == (LEVEL_EDIT if factory == "on" else LEVEL_READ)
 
 
 @pytest.mark.asyncio

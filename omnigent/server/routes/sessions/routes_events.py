@@ -5488,11 +5488,14 @@ def register_events_routes(
         """The session-updates read that keeps a non-owner viewer's stream open.
 
         Access is decided at the session's root. Only while Factory may be on: owners,
-        servers without permissions and streams opened with Factory off get none.
+        servers without permissions, unfiled sessions and streams opened with Factory off
+        get none. A filed session reads only while its project owner's flag is on.
         """
         from omnigent.server.session_sharing import (
             factory_session_policy_enabled,
+            factory_session_policy_enabled_for,
             project_policy_read_scope,
+            read_session_policy_project,
         )
 
         if (
@@ -5502,6 +5505,17 @@ def register_events_routes(
         ):
             return None
         root_id = conv.root_conversation_id or conv.id
+        flag_user_id = user_id
+        if conv.parent_conversation_id is None:
+            if conv.project_id is None:
+                return None
+            # The open check read this project's row. For a sub-agent or an admin, the
+            # viewer's own flag decides, as lists do.
+            project = read_session_policy_project(
+                conversation_store.storage_location, conv.project_id
+            )
+            if project is not None:
+                flag_user_id = project.user_id
 
         def readable() -> bool:
             from omnigent.db.utils import shared_read_scope
@@ -5523,7 +5537,9 @@ def register_events_routes(
 
         async def recheck() -> bool:
             # Read live each pass, so turning Factory off stops the reads.
-            return not factory_session_policy_enabled() or await asyncio.to_thread(readable)
+            return not factory_session_policy_enabled_for(flag_user_id) or await asyncio.to_thread(
+                readable
+            )
 
         return recheck
 
