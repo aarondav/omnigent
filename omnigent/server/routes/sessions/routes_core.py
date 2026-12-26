@@ -374,11 +374,13 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import (
     CONTINUATION_MAX_GRANTS,
     drop_disallowed_continuation_grants,
+    drop_factory_session_grants,
     factory_project_ids,
     factory_projects,
     factory_session_policy_enabled,
     project_policy_read_scope,
     project_uses_factory,
+    remember_session_policy_project,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -1297,21 +1299,30 @@ def register_core_routes(
         return {grant.user_id: grant.level for grant in grants}
 
     async def _copy_session_grants(
-        source_id: str, target_id: str, state: Any, workspace: str | None
+        source_id: str,
+        target_id: str,
+        state: Any,
+        workspace: str | None,
+        project_id: str | None,
     ) -> None:
         """Give *target_id*, a session created with no grants, *source_id*'s allowed grants.
 
         :param state: ``app.state``, whose sharing policy each copied grant must pass.
         :param workspace: The session's working directory, for the sharing mode's checks.
+        :param project_id: The source's project; a live Factory project copies only the owner.
         """
         if permission_store is None:
             return
-        grants = await asyncio.to_thread(
-            drop_disallowed_continuation_grants,
-            state,
-            await _list_session_grants(source_id),
-            load_workspace=lambda: workspace,
-        )
+
+        def allowed(grants: dict[str, int]) -> dict[str, int]:
+            kept = drop_disallowed_continuation_grants(
+                state, grants, load_workspace=lambda: workspace
+            )
+            return drop_factory_session_grants(
+                conversation_store.storage_location, project_id, kept
+            )
+
+        grants = await asyncio.to_thread(allowed, await _list_session_grants(source_id))
         for user_id, level in grants.items():
             await asyncio.to_thread(permission_store.grant, user_id, target_id, level)
 
@@ -7811,6 +7822,11 @@ def register_core_routes(
         else:
             fork_project_id = fork_resolution.project_id
             fork_project = fork_resolution.project
+            if fork_project is not None:
+                # Later Factory policy checks in this request reuse the row just read.
+                remember_session_policy_project(
+                    conversation_store.storage_location, fork_project.id, fork_project
+                )
 
         from omnigent.server.managed_hosts import read_managed_repo_workspaces
 
@@ -8066,9 +8082,20 @@ def register_core_routes(
         if continuation_grants is not None:
             # The fork has no grants but the caller's until here, so nobody else can
             # open it before it is shared as the source is.
-            await asyncio.to_thread(
-                _grant_continuation, permission_store, new_conv.id, continuation_grants
-            )
+            def grant_continuation(grants: dict[str, int]) -> None:
+                # A live Factory source's project ACL, not its session grants, shares the fork.
+                if factory_session_policy_enabled() and any(
+                    level != LEVEL_OWNER for level in grants.values()
+                ):
+                    root = session_access_roots(conversation_store, [source]).get(source.id)
+                    grants = drop_factory_session_grants(
+                        conversation_store.storage_location,
+                        root.project_id if root is not None else source.project_id,
+                        grants,
+                    )
+                _grant_continuation(permission_store, new_conv.id, grants)
+
+            await asyncio.to_thread(grant_continuation, continuation_grants)
         # Provision in the background with the caller's credentials.
         try:
             if body.host_type == "managed":
@@ -8767,7 +8794,7 @@ def register_core_routes(
                     # does (no creation default was applied), less any grant the
                     # sharing policy now refuses.
                     await _copy_session_grants(
-                        source.id, fork.id, request.app.state, fork.workspace
+                        source.id, fork.id, request.app.state, fork.workspace, source.project_id
                     )
                     # Created with no grants of its own, the fork is the caller's
                     # only through the copy: a source deleted meanwhile had none.

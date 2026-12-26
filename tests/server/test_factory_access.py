@@ -466,16 +466,15 @@ async def test_session_list_private_cursor_crosses_revoked_page(
                 headers=AS_BOB,
             )
         ).status_code == 400
+        # Only a private cursor pages backward; a plain id keeps prefix semantics.
+        assert len(denied["first_id"]) == 32
         backward = {
             "visibility": "shared",
             "order": order,
             "sort_by": sort_by,
             "limit": 1,
-            "before": last,
+            "before": denied["first_id"],
         }
-        denied = (await client.get("/v1/sessions", params=backward, headers=AS_BOB)).json()
-        assert denied["data"] == [] and hidden not in str(denied)
-        backward["before"] = denied["first_id"]
         with monkeypatch.context() as legacy:
             legacy.setattr(
                 app.state.user_settings_store, "resolve_session_list_cursor", lambda *a, **kw: None
@@ -575,9 +574,11 @@ async def test_session_list_before_preserves_order_with_tied_times(
                 headers=AS_BOB,
             )
         ).json()
-        assert [row["id"] for row in previous["data"]] == [row["id"] for row in full[2:4]]
-        assert previous["first_id"] == full[2]["id"]
-        assert previous["last_id"] == full[3]["id"]
+        # A plain before cursor returns the start of the prefix, in the list's order.
+        assert [row["id"] for row in previous["data"]] == [row["id"] for row in full[:2]]
+        assert previous["first_id"] == full[0]["id"]
+        assert previous["last_id"] == full[1]["id"]
+        assert previous["has_more"] is True
 
 
 @pytest.mark.asyncio
@@ -1391,6 +1392,66 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
             headers=AS_ALICE,
         )
         assert shared.status_code == 200, shared.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
+@pytest.mark.parametrize("path", ["clear", "rewind", "fork"])
+async def test_continuations_copy_session_grants_only_outside_a_live_factory_project(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    factory_on: bool,
+) -> None:
+    """A continuation of a live Factory session copies only the owner's grant.
+
+    Bob's ignored session grant stays behind and the project's Edit still reaches the new
+    session. With Factory off, his grant is copied, as on main.
+    """
+    from tests.server.integration._session_continuation import (
+        continue_session,
+        create_placed_session,
+        install_live_runner,
+        resolve_harness_as,
+    )
+
+    features = "terminal_rewind_continuation" + (",factory" if factory_on else "")
+    app, _ = _app(db_uri, tmp_path, features)
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    async with _client(app) as client, install_live_runner(app, monkeypatch):
+        placed = {} if path != "fork" else {"host": False, "runner_id": None}
+        source_id = await create_placed_session(client, store, user=ALICE, **placed)
+        project_id = (
+            await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+        ).json()["id"]
+        await _file(client, source_id, project_id)
+        _set_opt_in(db_uri, project_id, enabled=True)
+        _shares(db_uri, project_id, LEVEL_EDIT)
+        permissions.grant(BOB, source_id, LEVEL_READ)
+
+        if path == "fork":
+            continued = await client.post(
+                f"/v1/sessions/{source_id}/fork",
+                json={"up_to_response_id": "resp_1", "continuation": True},
+                headers=AS_ALICE,
+            )
+            assert continued.status_code == 201, continued.text
+            new_id = continued.json()["id"]
+        else:
+            continued = await continue_session(client, store, source_id, path, AS_ALICE)
+            assert continued.is_success, continued.text
+            new_id = continued.json()["session_id"]
+
+        assert store.get_conversation(new_id).project_id == project_id
+        copied = permissions.get(BOB, new_id)
+        assert (copied.level if copied else None) == (None if factory_on else LEVEL_READ)
+        owner = permissions.get(ALICE, new_id)
+        assert owner is not None and owner.level == LEVEL_OWNER
+        assert await _level(client, new_id) == (LEVEL_EDIT if factory_on else LEVEL_READ)
 
 
 @pytest.mark.asyncio

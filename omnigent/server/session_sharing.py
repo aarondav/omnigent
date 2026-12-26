@@ -242,6 +242,21 @@ def require_session_share_allowed(storage_location: str, project_id: str | None)
         )
 
 
+def drop_factory_session_grants(
+    storage_location: str, project_id: str | None, grants: dict[str, int]
+) -> dict[str, int]:
+    """Keep only owner grants for a session copied out of a live Factory project.
+
+    The project's ACL gives everyone else their access. Reads nothing unless a
+    non-owner grant is copied, and reuses a project row this operation already read.
+    """
+    if not project_id or all(level == LEVEL_OWNER for level in grants.values()):
+        return grants
+    if project_id not in factory_project_ids(storage_location, [project_id]):
+        return grants
+    return {grantee: level for grantee, level in grants.items() if level == LEVEL_OWNER}
+
+
 def is_reserved_grantee(user_id: str) -> bool:
     """Whether *user_id* names the local user or the public, ignoring case and outer space.
 
