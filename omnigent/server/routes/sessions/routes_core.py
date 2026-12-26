@@ -378,6 +378,7 @@ from omnigent.server.session_sharing import (
     factory_project_ids,
     factory_projects,
     factory_session_policy_enabled,
+    factory_session_policy_enabled_for,
     project_policy_read_scope,
     project_uses_factory,
     remember_session_policy_project,
@@ -487,9 +488,14 @@ def _filter_project_session_grants(
     user_is_admin: bool,
     permission_store: PermissionStore,
     conversation_store: ConversationStore,
+    *,
+    follow_project_acl: bool,
 ) -> tuple[set[str], dict[str, int]]:
-    """Resolve root policy once for a list/watch batch, then derive its inherited levels."""
-    if user_is_admin or user_id is None or not factory_session_policy_enabled():
+    """Resolve root policy once for a list/watch batch, then derive its inherited levels.
+
+    :param follow_project_acl: Whether live Factory project ACLs apply; off, nothing is read.
+    """
+    if user_is_admin or user_id is None or not follow_project_acl:
         return set(), _project_levels(user_id, conversations, perms_by_conv, user_is_admin)
     roots = session_access_roots(conversation_store, conversations)
     candidates = [
@@ -591,9 +597,12 @@ def _readable_watched_sessions(
     watched: list[str],
     user_id: str | None,
     connection: HTTPConnection | None,
+    *,
+    follow_project_acl: bool,
 ) -> tuple[list[Conversation], dict[str, list[SessionPermission]], bool, dict[str, int]]:
     """The watched sessions *user_id* may still read, as each session-updates pass decides.
 
+    :param follow_project_acl: Whether live Factory project ACLs apply to these sessions.
     :returns: The readable sessions with the grants, admin flag and project levels read.
     """
     if permission_store is not None:
@@ -616,6 +625,7 @@ def _readable_watched_sessions(
             user_is_admin,
             permission_store,
             conversation_store,
+            follow_project_acl=follow_project_acl,
         )
         if permission_store is not None
         else (set(), {})
@@ -4187,15 +4197,17 @@ def register_core_routes(
             archived_only_param = False
 
         factory = getattr(request.app.state, "factory", None)
+        # Live Factory project ACLs filter a list only while the caller's own flag is on.
+        follow_project_acl = (
+            permission_store is not None
+            and user_id is not None
+            and factory_session_policy_enabled_for(user_id)
+        )
         # Agent scope and a live Factory project's ACL can each hide listed rows.
         scope_can_filter = (
             (
                 (agent_scope_enabled(request) and factory_enabled(request.app.state.feature_flags))
-                or (
-                    permission_store is not None
-                    and user_id is not None
-                    and factory_session_policy_enabled()
-                )
+                or follow_project_acl
             )
             and factory is not None
             and cursor_store is not None
@@ -4401,6 +4413,7 @@ def register_core_routes(
                         user_is_admin,
                         permission_store,
                         conversation_store,
+                        follow_project_acl=follow_project_acl,
                     )
                     denied_side_boundaries = {
                         row.id
@@ -4459,6 +4472,7 @@ def register_core_routes(
                             user_is_admin,
                             permission_store,
                             conversation_store,
+                            follow_project_acl=follow_project_acl,
                         )
                         if permission_store is not None
                         else (set(), {})
@@ -4786,7 +4800,14 @@ def register_core_routes(
             # Keep the serial store reads on one thread and one checkout per engine.
             with shared_read_scope():
                 convs, perms_by_conv, user_is_admin, project_levels = _readable_watched_sessions(
-                    conversation_store, permission_store, watched, user_id, connection
+                    conversation_store,
+                    permission_store,
+                    watched,
+                    user_id,
+                    connection,
+                    # Like the list, only while the caller's own Factory flag is on.
+                    follow_project_acl=user_id is not None
+                    and factory_session_policy_enabled_for(user_id),
                 )
                 from omnigent.server.session_families import project_families
 

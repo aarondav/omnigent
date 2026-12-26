@@ -267,11 +267,14 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
 async def test_usage_applies_live_factory_access_before_loading_session_costs(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
+    caller_on: bool,
 ) -> None:
+    from omnigent.server.feature_flags import Feature, FeatureFlags
     from tests.server.test_factory_access import (
         AS_ALICE,
         AS_BOB,
@@ -283,7 +286,13 @@ async def test_usage_applies_live_factory_access_before_loading_session_costs(
     )
     from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
-    app, _provider = _app(db_uri, tmp_path, "factory")
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id in (
+                {ALICE, BOB} if caller_on else {ALICE}
+            )
+
+    app, _provider = _app(db_uri, tmp_path, LiveFlags())
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     sessions: dict[str, float] = {}
@@ -330,13 +339,17 @@ async def test_usage_applies_live_factory_access_before_loading_session_costs(
             _set_opt_in(db_uri, unshared_project, enabled=False)
             bob_report_after_opt_out = (await client.get("/v1/usage", headers=AS_BOB)).json()
 
-        assert {session["id"] for session in bob_report["sessions"]} == {shared}
+        # Like lists, usage follows the project ACL only while Bob's own flag is on.
+        assert {session["id"] for session in bob_report["sessions"]} == (
+            {shared} if caller_on else {shared, unshared}
+        )
         assert {session["id"] for session in alice_report["sessions"]} == {
             shared,
             unshared,
         }
         assert {session["id"]: session["cost_usd"] for session in bob_report["sessions"]} == {
-            shared: sessions[shared],
+            session_id: sessions[session_id]
+            for session_id in ([shared] if caller_on else sessions)
         }
         assert {session["id"] for session in bob_report_after_opt_out["sessions"]} == {
             shared,

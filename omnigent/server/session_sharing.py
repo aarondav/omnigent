@@ -117,14 +117,16 @@ def factory_session_policy_enabled() -> bool:
     return factory is not None and factory.may_be_enabled()
 
 
+def factory_session_policy_enabled_for(user_id: str | None) -> bool:
+    """Whether *user_id*'s own live Factory flag is on, without a store read."""
+    factory = _factory_policy.get()
+    return factory is not None and factory.may_be_enabled() and factory.enabled_for(user_id)
+
+
 def project_uses_factory(project: Project) -> bool:
     """Honor the owner's live flag and the project's plain Factory setting."""
-    factory = _factory_policy.get()
-    return (
-        factory is not None
-        and factory.may_be_enabled()
-        and factory.enabled_for(project.user_id)
-        and factory_config_enabled(project.config)
+    return factory_session_policy_enabled_for(project.user_id) and factory_config_enabled(
+        project.config
     )
 
 

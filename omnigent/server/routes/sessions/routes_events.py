@@ -5510,8 +5510,14 @@ def register_events_routes(
             # Fresh project facts each pass: the request's own read scope lasts as long
             # as the stream.
             with project_policy_read_scope(fresh=True), shared_read_scope():
+                # Unlike lists, streams follow the project ACL whatever the caller's flag.
                 sessions, *_ = _readable_watched_sessions(
-                    conversation_store, permission_store, [root_id], user_id, None
+                    conversation_store,
+                    permission_store,
+                    [root_id],
+                    user_id,
+                    None,
+                    follow_project_acl=factory_session_policy_enabled(),
                 )
             return bool(sessions)
 

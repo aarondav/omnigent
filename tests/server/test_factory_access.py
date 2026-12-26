@@ -557,13 +557,19 @@ async def test_session_list_private_cursor_crosses_revoked_page(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner_enabled", [False, True])
+@pytest.mark.parametrize(
+    "owner_enabled,caller_enabled",
+    [(True, True), (True, False), (False, True)],
+    ids=["both-on", "caller-off", "owner-off"],
+)
 async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
-    runtime_init: None, db_uri: str, tmp_path: Path, owner_enabled: bool
+    runtime_init: None, db_uri: str, tmp_path: Path, owner_enabled: bool, caller_enabled: bool
 ) -> None:
     class LiveFlags(FeatureFlags):
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == ALICE and owner_enabled
+            return feature is Feature.FACTORY and (
+                (user_id == ALICE and owner_enabled) or (user_id == BOB and caller_enabled)
+            )
 
     app, _ = _app(db_uri, tmp_path, LiveFlags())
     sessions = SqlAlchemyConversationStore(db_uri)
@@ -605,7 +611,8 @@ async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["data"] == []
-        if owner_enabled:
+        # The project ACL hides the child only while both the owner's and Bob's flags are on.
+        if owner_enabled and caller_enabled:
             assert child.id not in response.text
             assert any(map(is_write_statement, statements))
         else:
@@ -649,12 +656,19 @@ async def test_session_list_before_preserves_order_with_tied_times(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
 async def test_session_lists_ask_the_provider_in_bounded_batches(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
 ) -> None:
     from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
-    app, provider = _app(db_uri, tmp_path, "factory")
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id in (
+                {ALICE, BOB} if caller_on else {ALICE}
+            )
+
+    app, provider = _app(db_uri, tmp_path, LiveFlags())
     permissions = SqlAlchemyPermissionStore(db_uri)
     async with _client(app) as client:
         first, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
@@ -720,12 +734,18 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
         assert page.status_code == 200, page.text
         children = page.json()["data"]
         assert {row["id"] for row in children} == set(child_ids)
-        assert {row["permission_level"] for row in children} == {LEVEL_EDIT}
         assert {row["owner"] for row in children} == {ALICE}
+        if not caller_on:
+            # Lists follow the project ACL only while the caller's own flag is on.
+            assert {row["permission_level"] for row in children} == {LEVEL_READ}
+            assert root_reads == []
+            return
+        assert {row["permission_level"] for row in children} == {LEVEL_EDIT}
         expected_batches = [MAX_LEVELS_BATCH] * (len(root_ids) // MAX_LEVELS_BATCH)
         if remainder := len(root_ids) % MAX_LEVELS_BATCH:
             expected_batches.append(remainder)
-        assert sorted(count for count, _, _ in root_reads) == sorted(expected_batches * 3)
+        # Plus one bounded owner read for each of the page's two boundary roots.
+        assert sorted(count for count, _, _ in root_reads) == sorted(expected_batches * 3 + [1, 1])
         assert all("session_permissions.user_id =" in sql for _, sql, _ in root_reads)
         assert all(
             len({ALICE, BOB, RESERVED_USER_PUBLIC}.intersection(values)) == 1
@@ -1502,10 +1522,20 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
         assert child_share.status_code == 403, child_share.text
         assert permissions.get_direct(BOB, child.id) is None
         permissions.grant(BOB, child.id, LEVEL_READ)
-        with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
-            ws.send_json({"type": "watch", "session_ids": [child.id]})
-            frame = ws.receive_json()
-            assert frame["type"] == "snapshot" and frame["items"] == [], frame
+        # The updates socket, like lists, ignores the grant only while Bob's own flag is on.
+        # Opening the session ignores it either way.
+        for bob_enabled in (True, False):
+            if bob_enabled:
+                enabled_users.add(BOB)
+            else:
+                enabled_users.discard(BOB)
+            with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+                ws.send_json({"type": "watch", "session_ids": [child.id]})
+                frame = ws.receive_json()
+            listed = [item["id"] for item in frame["items"]]
+            assert frame["type"] == "snapshot" and listed == ([] if bob_enabled else [child.id])
+            opened = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
+            assert opened.status_code == 404, opened.text
         # Disabling the live flag restores sharing without changing stored settings.
         enabled_users.clear()
         stored_project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)

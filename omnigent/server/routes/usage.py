@@ -166,9 +166,10 @@ def _build_usage_report(
     user_is_admin: bool | None = None
     factory_policy_enabled = False
     if user_id is not None and permission_store is not None:
-        from omnigent.server.session_sharing import factory_session_policy_enabled
+        from omnigent.server.session_sharing import factory_session_policy_enabled_for
 
-        factory_policy_enabled = factory_session_policy_enabled()
+        # Like the session list, only while the caller's own Factory flag is on.
+        factory_policy_enabled = factory_session_policy_enabled_for(user_id)
     while True:
         page = conversation_store.list_conversations(
             limit=200,
@@ -208,6 +209,7 @@ def _build_usage_report(
                     False,
                     permission_store,
                     conversation_store,
+                    follow_project_acl=True,
                 )
                 conversations = [
                     conv
