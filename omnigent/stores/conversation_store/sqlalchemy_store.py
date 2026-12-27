@@ -155,6 +155,7 @@ from omnigent.stores.conversation_store import (
     MAX_STORED_PENDING_INPUTS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
+    PENDING_PERIOD_PAGE_SIZE,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -196,6 +197,7 @@ from omnigent.stores.conversation_store import (
     SessionActivity,
     SessionConnectivity,
     SessionListCursor,
+    SessionPendingPeriod,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -685,6 +687,7 @@ def _to_conversation(
             else None
         ),
         pending_elicitation_count=meta.pending_elicitation_count if meta else None,
+        pending_elicitation_since=meta.pending_elicitation_since if meta else None,
         runner_last_seen=meta.runner_last_seen if meta else None,
         next_position=row.next_position,
         background_work_running=meta.background_work_running if meta else None,
@@ -3389,6 +3392,25 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def list_project_pending_periods_page(
+        self, project_id: str, *, after: str | None = None
+    ) -> list[SessionPendingPeriod]:
+        meta = SqlConversationMetadata
+        statement = select(
+            meta.id, meta.pending_elicitation_count, meta.pending_elicitation_since
+        ).where(meta.workspace_id == current_workspace_id(), meta.project_id == project_id)
+        if after is not None:
+            statement = statement.where(meta.id > after)
+        with self._session("list_project_pending_periods_page") as session:
+            return [
+                SessionPendingPeriod(
+                    row.id, row.pending_elicitation_count, row.pending_elicitation_since
+                )
+                for row in session.execute(
+                    statement.order_by(meta.id).limit(PENDING_PERIOD_PAGE_SIZE)
+                )
+            ]
 
     def project_text_refresh_page(
         self,
@@ -8970,7 +8992,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id == conversation_id,
                 )
-                .values(pending_elicitation_count=count)
+                .values(
+                    pending_elicitation_count=count,
+                    pending_elicitation_since=case(
+                        (
+                            literal(count) > 0,
+                            func.coalesce(
+                                SqlConversationMetadata.pending_elicitation_since, now_epoch()
+                            ),
+                        ),
+                        else_=None,
+                    ),
+                )
             )
 
         run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)

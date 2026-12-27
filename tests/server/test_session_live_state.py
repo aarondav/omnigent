@@ -300,6 +300,36 @@ def test_forget_live_status_drops_dedupe_state(recording_store: _RecordingStore)
     assert not session_live_state.has_active_child("parent")
 
 
+def test_pending_count_period_uses_one_update(db_uri: str, monkeypatch) -> None:
+    """A count update must atomically preserve overlapping waits and reset an ended period."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests._helpers.statements import recorded_statements
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    start = int(clock())
+    for count, expected in (
+        (0, None),
+        (1, start + 1),
+        (2, start + 1),
+        (1, start + 1),
+        (0, None),
+        (1, start + 5),
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            store.set_pending_elicitation_count(session_id, count)
+        queries = [sql for sql in statements if not sql.startswith(("PRAGMA", "BEGIN"))]
+        assert len(queries) == 1 and queries[0].startswith("UPDATE ")
+        saved = store.get_conversation(session_id)
+        assert saved is not None
+        assert saved.pending_elicitation_count == count
+        assert saved.pending_elicitation_since == expected
+        clock.now += 1
+
+
 def test_pending_count_hook_persists_publish_and_resolve(db_uri: str) -> None:
     """Queued count transitions reach the real store in order; duplicates do not."""
     from sqlalchemy import event
