@@ -19,7 +19,7 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
-import type { ProjectIdentity } from "@/lib/factoryApi";
+import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 
 async function pollingPolicy(enabled: boolean) {
@@ -74,6 +74,7 @@ async function renderRoleRows(
   responseReason?: "question" | "approval" | "terminal" | "terminal-question",
   harness: string | null = null,
 ) {
+  let linkedState = "waiting for approval";
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
   const title = "Helper session with a very long title describing its implementation work";
   const description =
@@ -122,7 +123,11 @@ async function renderRoleRows(
             ? {
                 data: [
                   { session_id: "lead-session", involvement: description },
-                  { session_id: "helper-session", involvement: "Implements the fix" },
+                  {
+                    session_id: "helper-session",
+                    involvement: "Implements the fix",
+                    state: url.searchParams.get("names") === "true" ? linkedState : undefined,
+                  },
                 ],
                 next_cursor: null,
               }
@@ -161,7 +166,13 @@ async function renderRoleRows(
   await waitFor(() =>
     expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement(),
   );
-  return { ...view, client, title, description, reviewerName, helper };
+  async function setLinkedState(state: string) {
+    linkedState = state;
+    await client.refetchQueries({
+      queryKey: [...factoryKeys.ticket("demo", "ticket"), "sessions"],
+    });
+  }
+  return { ...view, client, title, description, reviewerName, helper, setLinkedState };
 }
 
 async function cardSocketJourney(
@@ -954,6 +965,34 @@ it.each([
     expect(helper).toHaveAccessibleName(new RegExp(expectedStatus));
     expect(within(helper).queryByText("Respond")).not.toBeInTheDocument();
     expect(within(helper).queryByTestId("factory-role-action")).not.toBeInTheDocument();
+    unmount();
+    client.clear();
+  },
+);
+
+// Server aging stays on Factory data; a stale roster cannot keep an answered prompt highlighted.
+it.each(["approval", "question"] as const)(
+  "shows the Factory aged state for a pending %s and clears on answer",
+  async (reason) => {
+    const { client, unmount, helper, setLinkedState } = await renderRoleRows(reason);
+    const status = within(helper).getByTestId("factory-role-status");
+    await waitFor(() => expect(status).toHaveTextContent(/^Needs response$/));
+    await act(() => setLinkedState("waiting on a prompt"));
+    await waitFor(() =>
+      expect(status).toHaveTextContent(
+        reason === "question" ? /^Needs response$/ : /^Waiting on a prompt$/,
+      ),
+    );
+    act(() => {
+      client.setQueryData<ReturnType<typeof conversation>>(
+        ["conversation-backfill", "helper-session"],
+        (previous) => previous && { ...previous, pending_elicitations_count: 0 },
+      );
+    });
+    await waitFor(() => {
+      if (reason === "question") expect(status).toHaveTextContent(/^Needs response$/);
+      else expect(status).toBeEmptyDOMElement();
+    });
     unmount();
     client.clear();
   },

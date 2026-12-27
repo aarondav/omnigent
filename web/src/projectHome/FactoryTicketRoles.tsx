@@ -228,12 +228,14 @@ function statusText(
 function SessionCard({
   card,
   raisedAsk,
+  linkedState,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
   /** The card's session raised the ticket's open question. */
   raisedAsk: boolean;
+  linkedState?: string;
   /** Its chat just closed, so focus comes back here once. */
   returnFocus: boolean;
   onFocusReturned?: () => void;
@@ -254,8 +256,16 @@ function SessionCard({
   const live = !unavailable && Boolean(session) && !session?.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
-  const responseStatus =
-    state?.kind === "awaiting" && !raisedAsk ? awaitingStateCopy(state).label : "Needs response";
+  const promptWaiting =
+    state?.kind === "awaiting" &&
+    state.count > 0 &&
+    !raisedAsk &&
+    linkedState === "waiting on a prompt";
+  const responseStatus = promptWaiting
+    ? "Waiting on a prompt"
+    : state?.kind === "awaiting" && !raisedAsk
+      ? awaitingStateCopy(state).label
+      : "Needs response";
   const status = respond
     ? responseStatus
     : statusText(unavailable, session ?? undefined, state?.kind);
@@ -365,6 +375,7 @@ export function FactoryTicketRoles({
     else void sessions.refetch();
   }
   const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
+  const linkedStates = new Map(links.map((link) => [link.session_id, link.state]));
   // Only a question raised by a session marks that session's card.
   const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
   const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
@@ -398,6 +409,7 @@ export function FactoryTicketRoles({
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}
                 raisedAsk={card.sessionId === askSessionId}
+                linkedState={linkedStates.get(card.sessionId)}
                 returnFocus={card.sessionId === returnFocusSessionId}
                 onFocusReturned={onFocusReturned}
               />
