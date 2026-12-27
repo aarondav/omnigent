@@ -155,6 +155,7 @@ from omnigent.stores.conversation_store import (
     MAX_STORED_PENDING_INPUTS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
+    PENDING_PERIOD_PAGE_SIZE,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -196,6 +197,7 @@ from omnigent.stores.conversation_store import (
     SessionActivity,
     SessionConnectivity,
     SessionListCursor,
+    SessionPendingPeriod,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -1115,6 +1117,12 @@ _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
 _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_FACTORY_METADATA_ROW = _SELECT_METADATA_ROW.add_columns(
+    SqlConversationMetadata.pending_elicitation_since
+)
+_SELECT_FACTORY_METADATA_ROWS = _SELECT_METADATA_ROWS.add_columns(
+    SqlConversationMetadata.pending_elicitation_since
 )
 
 
@@ -2155,7 +2163,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         ensure_fts_table(self._conv_engine, **schema_options(schema_policy))
 
-    def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
+    def _get_meta(
+        self, conversation_id: str, *, factory_pending_period: bool = False
+    ) -> SqlConversationMetadata | None:
         """
         Fetch the metadata row for a conversation from the Omnigent DB.
 
@@ -2167,7 +2177,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         with self._session("select_conversation_metadata_by_id") as meta_sess:
             row = meta_sess.execute(
-                _SELECT_METADATA_ROW,
+                _SELECT_FACTORY_METADATA_ROW if factory_pending_period else _SELECT_METADATA_ROW,
                 {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
             ).one_or_none()
         # A Core row reads by attribute like the ORM row, but has no deferred columns.
@@ -2604,7 +2614,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             pass
 
     def get_conversation(
-        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        self,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """
         Fetch a conversation by its unique ID.
@@ -2619,6 +2633,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param factory_pending_period: Factory-only opt-in to its deployed period column.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
             An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
@@ -2631,12 +2646,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).one_or_none()
             if row is None:
                 return None
-            meta = self._get_meta(conversation_id)
-            return _to_conversation(
+            meta = self._get_meta(conversation_id, factory_pending_period=factory_pending_period)
+            conversation = _to_conversation(
                 cast(SqlConversation, row),
                 meta,
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
+            if factory_pending_period and meta is not None:
+                conversation.pending_elicitation_since = meta.pending_elicitation_since
+            return conversation
 
     def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
         with self._conv_session("resolve_session_list_cursor") as session:
@@ -2958,7 +2976,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         return activity
 
     def get_conversations(
-        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> dict[str, Conversation]:
         """
         Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
@@ -2969,6 +2991,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated; empty input returns ``{}`` without a query.
+        :param factory_pending_period: Factory-only opt-in to its deployed period column.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
@@ -2989,12 +3012,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         if rows:
             with self._session("get_conversations") as meta_sess:
                 meta_rows = meta_sess.execute(
-                    _SELECT_METADATA_ROWS,
+                    _SELECT_FACTORY_METADATA_ROWS
+                    if factory_pending_period
+                    else _SELECT_METADATA_ROWS,
                     {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
                 ).all()
         meta_by_id = {meta.id: meta for meta in meta_rows}
         # Core rows read by attribute like ORM rows, but have no deferred columns.
-        return {
+        conversations = {
             row.id: _to_conversation(
                 cast(SqlConversation, row),
                 cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
@@ -3002,6 +3027,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             for row in rows
         }
+        if factory_pending_period:
+            for session_id, conversation in conversations.items():
+                meta = meta_by_id.get(session_id)
+                if meta is not None:
+                    conversation.pending_elicitation_since = meta.pending_elicitation_since
+        return conversations
 
     def list_child_conversation_ids_by_parent(
         self,
@@ -3389,6 +3420,25 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def list_project_pending_periods_page(
+        self, project_id: str, *, after: str | None = None
+    ) -> list[SessionPendingPeriod]:
+        meta = SqlConversationMetadata
+        statement = select(
+            meta.id, meta.pending_elicitation_count, meta.pending_elicitation_since
+        ).where(meta.workspace_id == current_workspace_id(), meta.project_id == project_id)
+        if after is not None:
+            statement = statement.where(meta.id > after)
+        with self._session("list_project_pending_periods_page") as session:
+            return [
+                SessionPendingPeriod(
+                    row.id, row.pending_elicitation_count, row.pending_elicitation_since
+                )
+                for row in session.execute(
+                    statement.order_by(meta.id).limit(PENDING_PERIOD_PAGE_SIZE)
+                )
+            ]
 
     def project_text_refresh_page(
         self,
@@ -8963,15 +9013,35 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         from sqlalchemy import update
 
-        def write(session: Session) -> None:
-            session.execute(
-                update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id == conversation_id,
-                )
-                .values(pending_elicitation_count=count)
+        statement = update(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == conversation_id,
+        )
+        if self.factory_pending_periods_enabled and self.factory_pending_periods_enabled():
+            now = now_epoch()
+            # MySQL evaluates SET left to right, so the period must read the old count first.
+            statement = statement.ordered_values(
+                (
+                    SqlConversationMetadata.pending_elicitation_since,
+                    case(
+                        (literal(count) <= 0, None),
+                        (
+                            func.coalesce(SqlConversationMetadata.pending_elicitation_count, 0)
+                            <= 0,
+                            now,
+                        ),
+                        else_=func.coalesce(
+                            SqlConversationMetadata.pending_elicitation_since, now
+                        ),
+                    ),
+                ),
+                (SqlConversationMetadata.pending_elicitation_count, count),
             )
+        else:
+            statement = statement.values(pending_elicitation_count=count)
+
+        def write(session: Session) -> None:
+            session.execute(statement)
 
         run_write_transaction(self._session_immediate, "set_pending_elicitation_count", write)
 

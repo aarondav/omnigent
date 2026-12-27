@@ -300,6 +300,48 @@ def test_forget_live_status_drops_dedupe_state(recording_store: _RecordingStore)
     assert not session_live_state.has_active_child("parent")
 
 
+@pytest.mark.parametrize("old_count", [0, None])
+def test_pending_count_period_uses_one_update(db_uri: str, monkeypatch, old_count) -> None:
+    """A reopened period must replace a stale age and preserve overlapping waits in one write."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests._helpers.statements import recorded_statements
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    store = SqlAlchemyConversationStore(db_uri)
+    store.factory_pending_periods_enabled = lambda: True
+    session_id = store.create_conversation().id
+    start = int(clock())
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == session_id)
+            .values(pending_elicitation_count=old_count, pending_elicitation_since=start - 3600)
+        )
+    for count, expected in (
+        (1, start),
+        (2, start),
+        (1, start),
+        (0, None),
+        (1, start + 4),
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            store.set_pending_elicitation_count(session_id, count)
+        queries = [sql for sql in statements if not sql.startswith(("PRAGMA", "BEGIN"))]
+        assert len(queries) == 1 and queries[0].startswith("UPDATE ")
+        saved = store.get_conversation(session_id, factory_pending_period=True)
+        assert saved is not None
+        assert saved.pending_elicitation_count == count
+        assert saved.pending_elicitation_since == expected
+        assert queries[0].split(" SET ", 1)[1].startswith("pending_elicitation_since=")
+        clock.now += 1
+
+
 def test_pending_count_hook_persists_publish_and_resolve(db_uri: str) -> None:
     """Queued count transitions reach the real store in order; duplicates do not."""
     from sqlalchemy import event
