@@ -45,6 +45,7 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.session_overlay import identity_session_launch_window
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runner.session_init_protocol import LaunchWindowState
+from omnigent.runtime.working_state_block import WRAPPER_TAGS as WRAPPER_TAGS
 from omnigent.server.session_instructions import session_init_launch
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -101,9 +102,6 @@ UNTRUSTED_INPUT_NOTICE = (
 )
 #: The bundled skill a Lead uses to draft its project's mandate with the owner.
 SETUP_PROJECT_SKILLS = frozenset({"setup-project"})
-
-#: Tags that frame Factory's instructions; inserted text never gets to open one.
-WRAPPER_TAGS = ("project_mandate", "project_identity_instructions", "project_start_guidance")
 
 _DEFUSED_OPENING = "‹"
 # Invisible characters a lookalike tag could hide between its letters.

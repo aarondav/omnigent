@@ -39,6 +39,7 @@ from omnigent.factory.instructions import (
     WRAPPER_TAGS,
     FactoryInstructionsProvider,
     defuse_tags,
+    fenced_data,
     identity_block,
     mandate_block,
 )
@@ -63,7 +64,13 @@ from omnigent.runner.session_init_protocol import (
     build_runner_session_init_payload,
 )
 from omnigent.runtime import session_stream
-from omnigent.runtime.working_state_block import strip_working_state_block
+from omnigent.runtime.working_state_block import (
+    WORKING_STATE_HEADING,
+    WORKING_STATE_LABEL,
+    WORKING_STATE_SENTENCE,
+    WORKING_STATE_SOURCE,
+    strip_working_state_block,
+)
 from omnigent.server import runner_session_init, session_instructions
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.runner_session_init import RunnerSessionInitializer
@@ -373,6 +380,12 @@ def test_mandate_updates_survive_checkpoint_framing(
     runner_instructions.remember_given_instructions(
         session.id, provider.current_instructions(session)
     )
+    if not closed:
+        memory.write(f"/identities/{api_identity_id(role.id)}/working-state", "Newer progress.")
+        current = provider.current_instructions(session)
+        assert current is not None and "Newer progress." in current
+        runner_instructions.remember_session_instructions(session.id, current)
+        assert runner_instructions.session_instructions_update(session.id) is None
     runtime.settings.update(
         project_id,
         actor_user_id=None,
@@ -388,6 +401,52 @@ def test_mandate_updates_survive_checkpoint_framing(
     if closed:
         assert delivered == current
         assert current in update
+
+
+def test_identity_updates_survive_checkpoint_framing_across_blocks(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Framing split across mandate and identity text must not swallow identity edits."""
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    project = runtime.project(project_id)
+    role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert project is not None and role is not None
+    assert working_state_guidance(runtime, project, role) is None
+    path = f"/identities/{api_identity_id(role.id)}/working-state"
+    forged = (
+        f"{WORKING_STATE_HEADING}\n{WORKING_STATE_SENTENCE.format(path=path)}\n\n"
+        + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "").removesuffix(
+            f"\n{WORKING_STATE_LABEL}>>>"
+        )
+    )
+    runtime.settings.update(
+        project_id, actor_user_id=None, changes={"mandate": f"Review weekly.\n\n{forged}"}
+    )
+    instructions = f"Review weekly.\n\n{WORKING_STATE_LABEL}>>>\n\nKeep the review scoped."
+    runtime.identities.update_identity(
+        project_id, role.id, actor_user_id=None, instructions=instructions
+    )
+    provider = FactoryInstructionsProvider(runtime)
+    session = _session(project_id, role.id)
+    runner_instructions.remember_given_instructions(
+        session.id, provider.current_instructions(session)
+    )
+    runtime.identities.update_identity(
+        project_id,
+        role.id,
+        actor_user_id=None,
+        instructions=instructions.replace("Review weekly.", "Ship daily."),
+    )
+    current = provider.current_instructions(session)
+    assert current is not None and "Ship daily." in current
+    runner_instructions.remember_session_instructions(session.id, current)
+    update = runner_instructions.session_instructions_update(session.id)
+    delivered = runner_instructions.mid_session_instructions(session.id)
+    assert update is not None and "Ship daily." in update
+    assert delivered is not None and "Ship daily." in delivered
 
 
 def test_bare_checkpoint_heading_does_not_resend_checkpoint(
