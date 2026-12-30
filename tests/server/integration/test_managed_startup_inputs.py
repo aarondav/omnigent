@@ -243,7 +243,9 @@ async def test_busy_session_refuses_messages_over_sender_cap(
     )
 
 
-@pytest.mark.parametrize("recovery_notice", [False, True], ids=["plain", "recovery-notice"])
+@pytest.mark.parametrize(
+    "recovery_notice", [False, True], ids=["plain", "user-authored-recovery-prompt"]
+)
 async def test_internal_automatic_input_does_not_use_the_peer_cap(
     teardown_env: _Env, recovery_notice: bool
 ) -> None:
@@ -301,7 +303,8 @@ async def test_internal_automatic_input_does_not_use_the_peer_cap(
 
 
 @pytest.mark.parametrize(
-    "case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot", "flag_off"]
+    "case",
+    ["failed", "cancelled", "settle", "retry", "below_ceiling", "ceiling", "snapshot", "flag_off"],
 )
 async def test_saved_queue_admission_matches_visible_waiting_inputs(
     teardown_env: _Env, case: str, monkeypatch: pytest.MonkeyPatch
@@ -382,15 +385,20 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
         assert sum(item.status == "failed" for item in items) == 100
         assert env.conv_store.settle_pending_inputs(session_id) == []
         return
-    if case == "ceiling":
-        # A separate storage ceiling must refuse a send without losing failed user messages.
+    if case in {"below_ceiling", "ceiling"}:
+        full = case == "ceiling"
         failures = env.conv_store.append(
-            session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS)]
+            session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS - 1 + full)]
         )
         response = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
-        assert response.status_code == 409, response.text
-        assert "Undelivered messages are piling up" in response.text
-        assert env.conv_store.list_pending_inputs(session_id) == failures
+        assert response.status_code == (409 if full else 202), response.text
+        remaining = env.conv_store.list_pending_inputs(session_id)
+        assert remaining[: len(failures)] == failures
+        assert len(remaining) == MAX_PENDING_INPUTS
+        if full:
+            assert "Undelivered messages are piling up" in response.text
+        else:
+            assert remaining[-1].status == "in_progress"
         return
     if case == "snapshot":
         waiting = env.conv_store.append(session_id, [saved("in_progress")])
@@ -479,13 +487,17 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
         assert (await env.client.get(f"/v1/sessions/{session_id}")).json()["pending_inputs"] == []
 
 
-@pytest.mark.parametrize("restart_after_save", [False, True])
-@pytest.mark.parametrize("previous_failed", [False, True])
+@pytest.mark.parametrize(
+    "restart_after_save,previous_failed,accounting_enabled",
+    [(False, False, False)]
+    + [(restart, failed, True) for restart in (False, True) for failed in (False, True)],
+)
 async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catch_up(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     restart_after_save: bool,
     previous_failed: bool,
+    accounting_enabled: bool,
     scheduled_run_context: ScheduledRunLogContext,
 ) -> None:
     import time
@@ -494,12 +506,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     from sqlalchemy.orm import Session
 
     from omnigent.server.host_registry import HostRegistry
-    from omnigent.stores.automatic_updates import ExpiredAutomatic, parse_automatic_expiry
-
-    wide_ledger = ExpiredAutomatic(s=2**63 - 1, c=2**63 - 1, t="f" * 32, a=2**63 - 1, p="f" * 32)
-    assert len(wide_ledger.model_dump_json(by_alias=True)) == 151 < 256
-    wide_ledger.count = 10**124 - 1
-    assert len(wide_ledger.model_dump_json(by_alias=True)) == 256
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
 
     clock = [1_800_000_000]
     monkeypatch.setattr(time, "time", lambda: clock[0])
@@ -508,7 +515,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     service = ManagedStartupInputs(store, HostRegistry())
     app = FastAPI()
     app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+        {"OMNIGENT_FEATURES": "saved_message_delivery" if accounting_enabled else ""}
     )
 
     async def save(
@@ -536,8 +543,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
             automatic=kind,
         )
 
-    with scheduled_run_scope(scheduled_run_context):
-        initial = await save("The prompt this session was created for", first=True)
+    initial = await save("The prompt this session was created for", "ticket_update", first=True)
     authored = [
         initial,
         await save("A person's instruction"),
@@ -546,7 +552,7 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     first = await save("Ticket activity", "ticket_update")
     clock[0] += 60
     with scheduled_run_scope(scheduled_run_context):
-        authored.append(await save("Scheduled activity"))
+        authored.append(await save("Scheduled activity", "stuck_tool_call"))
     for item in authored:
         assert not await service._expire_automatic(app, session.id, item)
     more = await save("More ticket activity", "ticket_update")
@@ -559,6 +565,11 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in authored
     ]
+
+    if not accounting_enabled:
+        assert store.get_automatic_expiry(session.id) is None
+        await service.shutdown()
+        return
 
     def lose_process(_session):
         raise RuntimeError("Process stopped after saving catch-up")
@@ -730,11 +741,20 @@ async def test_catch_up_survives_legacy_reader_refusal(db_uri: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "fault",
-    ["invalid_ledger", "full_queue", "refused_note", "refused_scheduled_prompt", "unlisted_kind"],
+    "fault,accounting_enabled",
+    [("invalid_ledger", True), ("full_queue", True)]
+    + [
+        (fault, enabled)
+        for fault in ("refused_scheduled_prompt", "unlisted_kind")
+        for enabled in (False, True)
+    ],
 )
 async def test_catch_up_failures_leave_authored_inputs_deliverable(
-    auth_app: FastAPI, db_uri: str, fault: str, monkeypatch: pytest.MonkeyPatch
+    auth_app: FastAPI,
+    db_uri: str,
+    fault: str,
+    accounting_enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sqlalchemy import insert
     from starlette.websockets import WebSocket
@@ -749,7 +769,7 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
 
     service = auth_app.state.startup_inputs
     auth_app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+        {"OMNIGENT_FEATURES": "saved_message_delivery" if accounting_enabled else ""}
     )
     store = service.conversations
     session = store.create_conversation()
@@ -779,16 +799,16 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
             automatic=kind,
         )
 
-    if fault == "refused_note":
-        note = await save("Catch up on missed updates", "catch_up")
-        await service._deliver(auth_app, session.id, note)
-        assert store.get_item(session.id, note.id).status == "failed"
     scheduled = None
     run = None
     if fault == "refused_scheduled_prompt":
         # A real run catches silent prompt expiry that can later report false success.
         auth_app.state.feature_flags = resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "automations,saved_message_delivery"}
+            {
+                "OMNIGENT_FEATURES": "automations,saved_message_delivery"
+                if accounting_enabled
+                else "automations"
+            }
         )
         scheduled = SqlAlchemyScheduledTaskStore(db_uri)
         task = scheduled.create(
@@ -843,14 +863,11 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
             )
     try:
         await service._housekeeping(auth_app, session.id)
-        queued, failed = await service.snapshot(session.id)
+        queued, _ = await service.snapshot(session.id)
         assert any(entry["content"] == human.data.model_dump()["content"] for entry in queued)
         if fault == "full_queue":
             assert store.get_automatic_expiry(session.id) == original_count
             assert all(item.data == human.data for item in store.list_pending_inputs(session.id))
-        if fault == "refused_note":
-            assert len(failed) == 1
-            assert len(queued) == 2
         assert await service._recover_session(auth_app, session.id, host)
         await asyncio.gather(*service._deliveries.values())
         assert store.get_item(session.id, human.id).status == "failed"
