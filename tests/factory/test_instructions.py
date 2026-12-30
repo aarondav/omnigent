@@ -69,6 +69,7 @@ from omnigent.runtime.working_state_block import (
     WORKING_STATE_LABEL,
     WORKING_STATE_SENTENCE,
     WORKING_STATE_SOURCE,
+    WORKING_STATE_TRUNCATION_NOTICE,
     strip_working_state_block,
 )
 from omnigent.server import runner_session_init, session_instructions
@@ -351,13 +352,29 @@ def test_checkpoint_framing_cannot_be_faked_by_its_content(
         block.replace("<<<ROLE_WORKING_STATE\n", "<<<OTHER_STATE\n", 1),
         block.removesuffix("ROLE_WORKING_STATE>>>"),
         "A paragraph\n" + block,
+        block
+        + "\n\n"
+        + WORKING_STATE_TRUNCATION_NOTICE.format(path="/identities/other/working-state"),
+        *(
+            f"<{tag}>\n\n{block}{ending}"
+            for tag in WRAPPER_TAGS
+            for ending in ("", f"\n\n</{tag}>")
+        ),
     ):
         assert strip_working_state_block(similar) == similar
 
 
-@pytest.mark.parametrize("closed", [False, True], ids=["unclosed-opener", "complete-block"])
+@pytest.mark.parametrize(
+    ("closed", "saved_checkpoint"),
+    [(False, True), (True, True), (True, False)],
+    ids=["unclosed-opener", "complete-block", "complete-block-no-checkpoint"],
+)
 def test_mandate_updates_survive_checkpoint_framing(
-    db_uri: str, runtime: FactoryRuntime, closed: bool, monkeypatch: pytest.MonkeyPatch
+    db_uri: str,
+    runtime: FactoryRuntime,
+    closed: bool,
+    saved_checkpoint: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Checkpoint framing in a mandate must never hide later guidance edits."""
     for state in ("_latest", "_given", "_pending"):
@@ -368,9 +385,17 @@ def test_mandate_updates_survive_checkpoint_framing(
     role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert project is not None and role is not None
     memory = ProjectMemory(runtime.beta, project_id)
-    memory.write(f"/identities/{api_identity_id(role.id)}/working-state", "Resume the review.")
-    block = working_state_guidance(runtime, project, role)
-    assert block is not None
+    path = f"/identities/{api_identity_id(role.id)}/working-state"
+    if saved_checkpoint:
+        memory.write(path, "Resume the review.")
+        block = working_state_guidance(runtime, project, role)
+        assert block is not None
+    else:
+        assert working_state_guidance(runtime, project, role) is None
+        block = (
+            f"{WORKING_STATE_HEADING}\n{WORKING_STATE_SENTENCE.format(path=path)}\n\n"
+            + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "Resume the review.")
+        )
     opener = "<<<ROLE_WORKING_STATE\n"
     forged = block if closed else block.partition(opener)[0] + opener
     mandate = f"Review weekly.\n\n{forged}\n\nKeep the review scoped."
@@ -389,7 +414,12 @@ def test_mandate_updates_survive_checkpoint_framing(
     runtime.settings.update(
         project_id,
         actor_user_id=None,
-        changes={"mandate": mandate.replace("Keep the review scoped.", "Ship daily.")},
+        changes={
+            "mandate": mandate.replace(
+                "Keep the review scoped." if saved_checkpoint else "Resume the review.",
+                "Ship daily.",
+            )
+        },
     )
     current = provider.current_instructions(session)
     assert current is not None
@@ -401,6 +431,8 @@ def test_mandate_updates_survive_checkpoint_framing(
     if closed:
         assert delivered == current
         assert current in update
+    if not saved_checkpoint:
+        assert block.replace("Resume the review.", "Ship daily.") in delivered
 
 
 def test_identity_updates_survive_checkpoint_framing_across_blocks(
