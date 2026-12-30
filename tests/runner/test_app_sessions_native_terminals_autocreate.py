@@ -86,7 +86,6 @@ from omnigent.runner.session_instructions import (
     remember_session_skills,
 )
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
-from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolGroupsConfig
 from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
@@ -102,7 +101,6 @@ from tests.runner.conftest import (
 )
 from tests.runner.helpers import NullServerClient, make_test_terminal_instance
 
-_CLAUDE_GUIDANCE = f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{FALLING_BEHIND_INSTRUCTION}"
 _PI_SESSION_ID = "47f049b9d13df4db397c7f46859b825f"
 
 
@@ -2809,7 +2807,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
 
     args = captured["spec"].args
     assert _fresh_claude_startup_prompt(args) == (
-        f"Be a concise, careful coding assistant.\n\n{_CLAUDE_GUIDANCE}"
+        f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
 
 
@@ -4239,9 +4237,9 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
     if resumed:
         assert "--append-system-prompt" not in launched_args
         assert "--append-system-prompt-file" not in launched_args
-        assert startup_context.read_text(encoding="utf-8") == _CLAUDE_GUIDANCE
+        assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
     else:
-        assert _fresh_claude_startup_prompt(launched_args) == _CLAUDE_GUIDANCE
+        assert _fresh_claude_startup_prompt(launched_args) == WORKSPACE_IMAGE_INSTRUCTION
         assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
@@ -7684,7 +7682,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
     # early no longer cascades into "no server running" (#540).
     assert spec.keep_alive_after_exit is True
     args = spec.args
-    assert _fresh_claude_startup_prompt(args) == _CLAUDE_GUIDANCE
+    assert _fresh_claude_startup_prompt(args) == WORKSPACE_IMAGE_INSTRUCTION
     settings = _load_claude_invocation_settings(args)
     assert "PermissionRequest" in settings["hooks"]
     permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
@@ -7911,7 +7909,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
     )
     # A pinned session's spawns stay on the claude family, so it gets neither
     # the routed-spawn note nor the pre-approvals the cross-family hop needs.
-    assert _fresh_claude_startup_prompt(spec.args) == _CLAUDE_GUIDANCE
+    assert _fresh_claude_startup_prompt(spec.args) == WORKSPACE_IMAGE_INSTRUCTION
 
 
 async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_routed(

@@ -3384,7 +3384,6 @@ async def _auto_create_pi_terminal(
         agent_spec,
         server_client,
         session_id,
-        harness="pi-native",
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
     )
@@ -4810,7 +4809,7 @@ async def _auto_create_devin_terminal(
     authored = raw_author_instructions(spec) if spec is not None else None
     rule_is_live = write_devin_agent_rule(workspace_path, authored, session_id=session_id)
     preamble = (
-        build_native_startup_instructions(None if rule_is_live else spec, harness="devin-native"),
+        build_native_startup_instructions(None if rule_is_live else spec),
         latest_session_instructions(session_id),
     )
     write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
@@ -6728,7 +6727,6 @@ async def _auto_create_codex_terminal(
         session_id,
         _codex_routing_note,
         _codex_memory_import,
-        harness="codex-native",
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
         memory_guidance_task=_codex_memory_guidance_task,
@@ -8179,7 +8177,6 @@ async def _auto_create_antigravity_terminal(
         agent_spec,
         server_client,
         session_id,
-        harness="antigravity-native",
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
     )
@@ -8874,14 +8871,12 @@ def _opencode_session_instructions_from_spec(
 
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     if spec is None:
-        return build_native_startup_instructions(None, harness="opencode-native")
-    return build_instructions_nullable(spec, None, [], harness="opencode-native")
+        return build_native_startup_instructions(None)
+    return build_instructions_nullable(spec, None, [])
 
 
 def _native_startup_instructions_from_spec(
     agent_spec: AgentSpec | ResolvedSpec | None,
-    *,
-    harness: str | None = None,
 ) -> str:
     """Compose native startup instructions without turn-bound framework metadata.
 
@@ -8891,13 +8886,12 @@ def _native_startup_instructions_from_spec(
 
     :param agent_spec: Agent spec object, or a resolved wrapper carrying a
         ``spec`` attribute. ``None`` means no spec was available.
-    :param harness: Native harness selected for this launch.
     :returns: Author instructions followed by stable framework guidance.
     """
     from omnigent.runtime.prompt import build_native_startup_instructions
 
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
-    return build_native_startup_instructions(spec, harness=harness)
+    return build_native_startup_instructions(spec)
 
 
 async def _antigravity_startup_agent_spec(
@@ -8924,7 +8918,6 @@ async def _native_startup_instructions(
     server_client: httpx.AsyncClient | None,
     session_id: str,
     *launch_notes: str | None,
-    harness: str | None = None,
     workspace: str | Path | None = None,
     memory_suppressed: bool = False,
     memory_guidance_task: asyncio.Task[str | None] | None = None,
@@ -8940,7 +8933,6 @@ async def _native_startup_instructions(
     :param server_client: The runner's client for the Omnigent server, used to
         fetch the memory index.
     :param session_id: The session being launched.
-    :param harness: Native harness selected for this launch.
     :param launch_notes: Additional framework notes, in order; ``None`` skipped.
     :param workspace: The session's working directory, which names its project
         in the memory guidance.
@@ -8960,7 +8952,7 @@ async def _native_startup_instructions(
             workspace=workspace,
         )
     parts = [
-        _native_startup_instructions_from_spec(agent_spec, harness=harness),
+        _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
         memory_guidance,
         latest_session_instructions(session_id),
@@ -12080,7 +12072,6 @@ async def _auto_create_claude_terminal(
         session_id,
         routed_spawn_note,
         claude_memory_import,
-        harness="claude-native",
         workspace=workspace,
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,

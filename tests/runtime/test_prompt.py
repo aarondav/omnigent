@@ -28,16 +28,12 @@ from omnigent.runtime.prompt import (
     history_to_input_items,
     raw_author_instructions,
 )
-from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SkillSpec
 from tests._image_fixtures import _TINY_PNG_BASE64
 
 _DEFAULT_FRAMEWORK_INSTRUCTIONS = (
     f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-)
-_QUEUE_FRAMEWORK_INSTRUCTIONS = (
-    f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{FALLING_BEHIND_INSTRUCTION}"
 )
 _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
 
@@ -651,12 +647,12 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
         (
             "openai-agents",
             InstructionDelivery.COMPOSED_PER_TURN,
-            f"Agent prompt\n\n{_QUEUE_FRAMEWORK_INSTRUCTIONS}",
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
         ),
         (
             "claude-sdk",
             InstructionDelivery.COMPOSED_SESSION_SNAPSHOT,
-            f"Agent prompt\n\n{_QUEUE_FRAMEWORK_INSTRUCTIONS}",
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
         ),
         (
             "cursor",
@@ -665,11 +661,6 @@ def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
         ),
         (
             "claude-native",
-            InstructionDelivery.AGENT_STARTUP_ADDITIVE,
-            f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}\n\n{FALLING_BEHIND_INSTRUCTION}",
-        ),
-        (
-            "pi-native",
             InstructionDelivery.AGENT_STARTUP_ADDITIVE,
             f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}",
         ),
@@ -712,7 +703,7 @@ def test_delivered_instructions_gate_the_fallback_line_per_harness() -> None:
     )
     assert compose_delivered_instructions(spec, "hermes").text == _DEFAULT_FRAMEWORK_INSTRUCTIONS
     assert compose_delivered_instructions(spec, "openai-agents").text == (
-        f"You are a helpful assistant.\n\n{_QUEUE_FRAMEWORK_INSTRUCTIONS}"
+        f"You are a helpful assistant.\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
 
 
@@ -729,7 +720,7 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
     )
     assert injected.skill_listing == listing
     assert injected.text == (
-        f"Agent prompt\n\nRequest prompt\n\n{listing}\n\n{_QUEUE_FRAMEWORK_INSTRUCTIONS}"
+        f"Agent prompt\n\nRequest prompt\n\n{listing}\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
     # A startup channel carries no listing whatever the turn's tools.
     startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)

@@ -16,12 +16,6 @@ from omnigent.runtime.queue_limits import (
     input_class_from_model,
 )
 
-FALLING_BEHIND_INSTRUCTION = (
-    "## When you fall behind\n"
-    "Group related replies and acknowledge delays once. Delegate only when allowed.\n"
-    "Slow optional checks and avoid unnecessary messages. Never discard waiting work."
-)
-
 _CAP_LINES = {
     PERSON_CAP: f"One person's queue reached its limit ({PERSON_CAP} of {PERSON_CAP}).",
     PEOPLE_CAP: f"People's messages reached the session limit ({PEOPLE_CAP} of {PEOPLE_CAP}).",
@@ -30,7 +24,6 @@ _CAP_LINES = {
 
 
 def supports_queue_notice(harness: str | None) -> bool:
-    """Use the same capability for the notice and its standing guidance."""
     capabilities = harness_capabilities().get(canonicalize_harness(harness) or "")
     return capabilities is not None and capabilities.queue_backlog_notice
 
@@ -52,10 +45,13 @@ def queue_snapshot(
     for item in saved:
         if item.status != "failed":
             counts.add(input_class_from_model(item.data), item.created_by)
-            waiting[item.id] = item.created_at
+            counts.stable_ids.add(item.id)
+            if item.status == "in_progress":
+                waiting[item.id] = item.created_at
     for entry in native:
         identity = entry.stable_id or entry.pending_id
-        if identity and identity not in waiting:
+        if identity and identity not in counts.stable_ids:
+            counts.stable_ids.add(identity)
             counts.add(entry.sender_class, entry.created_by)
             if entry.input_enqueued_at_ms is not None:
                 waiting[identity] = entry.input_enqueued_at_ms / 1000
@@ -82,15 +78,20 @@ def queue_note(
     if not remaining:
         return None
     age = wait_text(now - min(remaining))
-    note = f"Queue: {len(remaining)} waiting, the oldest for {age}."
-    return f"{note}\n{_CAP_LINES[cap]}" if cap in _CAP_LINES else note
+    lines = [f"Queue: {len(remaining)} waiting at delivery, the oldest for {age}."]
+    if cap in _CAP_LINES:
+        lines.append(_CAP_LINES[cap])
+    lines.extend(
+        (
+            "Group related replies. Acknowledge delays once. Delegate only when allowed.",
+            "Defer optional checks and avoid extra messages. Never discard waiting work.",
+        )
+    )
+    return "\n".join(lines)
 
 
 def queue_content(harness: str | None, content: Any, note: str) -> Any:
     """Attach the notice to a copy of the latest prompt, never to runner history."""
-    if not supports_queue_notice(harness):
-        return content
-
     if isinstance(content, str):
         content = [{"type": "input_text", "text": content}]
     if not isinstance(content, list) or not content:

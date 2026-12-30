@@ -8009,14 +8009,13 @@ def create_runner_app(
             _authored_bg = raw_author_instructions(cached_spec) is not None
             if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 instructions = build_instructions_nullable(
-                    cached_spec, _raw_per_request_instructions, [], harness=harness_name
+                    cached_spec, _raw_per_request_instructions, []
                 )
             else:
                 instructions = build_instructions(
                     cached_spec,
                     _raw_per_request_instructions,
                     [],
-                    harness=harness_name,
                     framework_instructions=claude_sdk_session_instructions(harness_name, conv),
                 )
             # Warn once per (conversation, harness, delivery) if the agent has
@@ -8835,7 +8834,7 @@ def create_runner_app(
                         _ic_ds = InstructionComposition(
                             authored_present=_authored_ds,
                             composed=build_instructions_nullable(
-                                _instr_spec_ds, _per_req_instr, [], harness=harness_name
+                                _instr_spec_ds, _per_req_instr, []
                             ),
                         )
                         # Gated harnesses get nullable — skip the fallback literal.
@@ -8850,7 +8849,6 @@ def create_runner_app(
                                     _instr_spec_ds,
                                     _per_req_instr,
                                     [],
-                                    harness=harness_name,
                                     framework_instructions=claude_sdk_session_instructions(
                                         harness_name, conv_id
                                     ),

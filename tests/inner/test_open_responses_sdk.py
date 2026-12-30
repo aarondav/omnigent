@@ -377,12 +377,6 @@ class TestOpenResponsesExecutor(unittest.TestCase):
         self.assertNotIn(payload, output)
 
     def test_simple_text_response(self):
-        from omnigent.runtime.queue_notice import queue_content
-
-        note = "Queue: 2 waiting, the oldest for 1 min."
-        original = [{"type": "input_text", "text": "hello"}]
-        content = queue_content("open-responses", original, note)
-
         async def _t():
             @dataclass
             class FakeTextDeltaEvent:
@@ -408,16 +402,12 @@ class TestOpenResponsesExecutor(unittest.TestCase):
             events = [
                 e
                 async for e in executor.run_turn(
-                    [{"role": "user", "content": content}],
+                    [{"role": "user", "content": "hello"}],
                     [],
                     "You are helpful.",
                     ExecutorConfig(model="gpt-5.3-codex"),
                 )
             ]
-            context, user = executor._client.responses.last_kwargs["input"]
-            self.assertEqual(context["role"], "system")
-            self.assertEqual(context["content"], [{"type": "input_text", "text": note}])
-            self.assertEqual(user["content"], original)
             self.assertIsInstance(events[0], TextChunk)
             self.assertEqual(events[0].text, "Hello ")
             self.assertIsInstance(events[1], TextChunk)
@@ -612,6 +602,12 @@ class TestOpenResponsesExecutor(unittest.TestCase):
         past itself, or the model will stop seeing the notice on the next
         turn and any self-wake loop will run forever."""
 
+        from omnigent.runner.app_support import _TurnMessage
+
+        original = [{"type": "input_text", "text": "first"}]
+        message = _TurnMessage({"role": "user", "content": original, "session_id": "s1"}, None)
+        turn = message.with_queue_notice("open-responses", message, [_TurnMessage({}, None)])
+
         async def _t():
             @dataclass
             class FakeTextDeltaEvent:
@@ -637,17 +633,22 @@ class TestOpenResponsesExecutor(unittest.TestCase):
             [
                 e
                 async for e in executor.run_turn(
-                    [{"role": "user", "content": "first", "session_id": "s1"}],
+                    [turn],
                     [],
                     "",
                     ExecutorConfig(model="gpt-5.3-codex"),
                 )
             ]
 
+            context, user = client.responses.last_kwargs["input"]
+            self.assertEqual(context["role"], "system")
+            self.assertIn("Group related replies.", context["content"][0]["text"])
+            self.assertEqual(user["content"], original)
             state = executor._get_or_create_session_state("s1")
             # First persisted user message consumed; cursor at len(persisted)+1.
             self.assertEqual(state.history_cursor, 2)
             self.assertEqual(state.previous_response_id, "resp_1")
+            self.assertEqual(state.conversation_items, [user])
 
             second_resp = FakeResponse(output=[], output_text="two", id="resp_2")
             client.responses._response = [
@@ -682,6 +683,8 @@ class TestOpenResponsesExecutor(unittest.TestCase):
             sent_input = client.responses.last_kwargs["input"]
             sent_text = json.dumps(sent_input)
             self.assertIn("unread inbox item", sent_text)
+            self.assertEqual(client.responses.last_kwargs["previous_response_id"], "resp_1")
+            self.assertNotIn("Group related replies.", sent_text)
 
             # Cursor should reflect persisted messages only (2 so far), plus
             # the +1 bump the executor does after the final response. It must

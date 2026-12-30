@@ -735,12 +735,6 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
         )
 
     def test_streams_text_and_tool_events(self):
-        from omnigent.runtime.queue_notice import queue_content
-
-        note = "Queue: 2 waiting, the oldest for 1 min."
-        original = [{"type": "input_text", "text": "hello"}]
-        content = queue_content("openai-agents", original, note)
-
         async def _t():
             _FakeRunner.last_calls = []
             _FakeRunner.next_result = _FakeResult(
@@ -764,16 +758,12 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
                 events = [
                     e
                     async for e in executor.run_turn(
-                        [{"role": "user", "content": content, "session_id": "s1"}],
+                        [{"role": "user", "content": "hi", "session_id": "s1"}],
                         [{"name": "add", "description": "Add", "parameters": {"type": "object"}}],
                         "Be helpful.",
                     )
                 ]
 
-            context, user = _FakeRunner.last_calls[0]["input"]
-            self.assertEqual(context["role"], "system")
-            self.assertEqual(context["content"], [{"type": "input_text", "text": note}])
-            self.assertEqual(user["content"], original)
             self.assertIsInstance(events[0], TextChunk)
             self.assertEqual(events[0].text, "Hello ")
             self.assertIsInstance(events[1], ToolCallRequest)
@@ -1251,6 +1241,12 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
         notice was never stored. The agent then ran with ``input=""`` and kept
         generating forever without seeing the notice."""
 
+        from omnigent.runner.app_support import _TurnMessage
+
+        original = [{"type": "input_text", "text": "first"}]
+        message = _TurnMessage({"role": "user", "content": original, "session_id": "s1"}, None)
+        turn = message.with_queue_notice("openai-agents", message, [_TurnMessage({}, None)])
+
         async def _t():
             _FakeRunner.last_calls = []
             executor = OpenAIAgentsSDKExecutor(client=object())
@@ -1262,12 +1258,16 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
                 first_events = [
                     e
                     async for e in executor.run_turn(
-                        [{"role": "user", "content": "first", "session_id": "s1"}],
+                        [turn],
                         [],
                         "",
                     )
                 ]
                 self.assertEqual(first_events[-1].response, "one")
+                context, user = _FakeRunner.last_calls[0]["input"]
+                self.assertEqual(context["role"], "system")
+                self.assertIn("Group related replies.", context["content"][0]["text"])
+                self.assertEqual(user["content"], original)
 
                 state = executor._get_or_create_session_state(_fake_agents_sdk(), "s1")
                 # After the first turn, the cursor should be past the user and

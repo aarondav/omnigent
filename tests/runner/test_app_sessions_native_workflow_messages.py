@@ -965,7 +965,7 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
         notes = [note for item in body["content"] for note in framework_notices(item["content"])]
         assert len(notes) == int(remaining > 0)
         if remaining:
-            assert notes[0].startswith(f"Queue: {remaining} waiting, the oldest for ")
+            assert notes[0].startswith(f"Queue: {remaining} waiting at delivery, the oldest for ")
     continuation_latest = hc.turn_latest_texts[1:]
     assert continuation_latest == ["2", "3", "4"], (
         f"expected one continuation turn per buffered message delivering "

@@ -29,7 +29,7 @@ from omnigent.inner.sandbox import HarnessSandboxValidationError
 from omnigent.models.model_resolver import ModelResolutionError
 from omnigent.process_logging import process_log_reference
 from omnigent.runner.native import ResolvedSpec
-from omnigent.runtime.queue_notice import queue_content, queue_note
+from omnigent.runtime.queue_notice import queue_content, queue_note, supports_queue_notice
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -54,7 +54,9 @@ class _TurnMessage(dict[str, Any]):
             or str(id(self))
         )
         self.enqueued_at = (
-            snapshot.get("created_at") or self.get("input_enqueued_at_ms", 0) / 1000 or time.time()
+            snapshot.get("created_at")
+            or (self.get("input_enqueued_at_ms") or 0) / 1000
+            or time.time()
         )
         self.waiting: dict[str, float] = snapshot.get("waiting", {})
         self.cap = snapshot.get("cap")
@@ -64,6 +66,8 @@ class _TurnMessage(dict[str, Any]):
         self, harness: str | None, event: _JsonObject, buffer: Sequence[_JsonObject]
     ) -> _JsonObject:
         """Use the newest server snapshot plus the runner's remaining buffer."""
+        if not supports_queue_notice(harness):
+            return event
         remaining = [item for item in buffer if isinstance(item, _TurnMessage)]
         latest = remaining[-1] if remaining else self
         waiting = dict(latest.waiting)

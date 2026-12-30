@@ -2693,9 +2693,8 @@ def test_resize_notice_and_framework_context_preserve_native_input(
 
 @pytest.mark.parametrize("timeout", [False, True])
 async def test_queue_notice_is_advisory(tmp_path, monkeypatch, timeout, caplog):
-    from omnigent.runtime.queue_notice import queue_content
+    from omnigent.runner.app_support import _TurnMessage
 
-    note = "Queue: 2 waiting, the oldest for 1 min."
     calls = {}
 
     class Client(_FakeCodexNativeClient):
@@ -2707,16 +2706,15 @@ async def test_queue_notice_is_advisory(tmp_path, monkeypatch, timeout, caplog):
 
     monkeypatch.setattr("omnigent.harnesses.codex_native.app_server.CodexAppServerClient", Client)
     _start_state(tmp_path)
-    content = queue_content("codex-native", [{"type": "input_text", "text": "hello"}], note)
+    message = _TurnMessage({"role": "user", "content": "hello"}, None)
+    turn = message.with_queue_notice("codex-native", message, [_TurnMessage({}, None)])
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
     caplog.set_level("DEBUG", logger=codex_native_executor.__name__)
-    events = [
-        event async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
-    ]
+    events = [event async for event in executor.run_turn([turn], [], "")]
     assert any(isinstance(event, TurnComplete) for event in events), events
     [context] = calls["thread/inject_items"]["items"]
     assert context["role"] == "developer"
-    assert context["content"] == [{"type": "input_text", "text": note}]
+    assert "Group related replies." in context["content"][0]["text"]
     assert calls["turn/start"]["input"] == [{"type": "text", "text": "hello"}]
     if timeout:
         assert "queue notice" in caplog.text

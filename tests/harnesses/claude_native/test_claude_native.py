@@ -48,7 +48,6 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import tool_result_replay as trc
 from omnigent.runtime import workflow
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
-from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION
 from omnigent.spec import load_omnigent_yaml
 from omnigent.telemetry.request_headers import client_user_agent
 from omnigent.terminals.ws_common import (
@@ -7803,7 +7802,7 @@ def test_wrapper_spec_startup_instructions_resolves_prompt(tmp_path: Path) -> No
     result = claude_native._wrapper_spec_startup_instructions(spec_path)
     assert result is not None
     assert "Claude Code is running in the session terminal" in result
-    assert result.endswith(f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{FALLING_BEHIND_INSTRUCTION}")
+    assert result.endswith(WORKSPACE_IMAGE_INSTRUCTION)
 
 
 def test_wrapper_spec_startup_instructions_degrades_on_malformed_spec(tmp_path: Path) -> None:
@@ -7811,8 +7810,7 @@ def test_wrapper_spec_startup_instructions_degrades_on_malformed_spec(tmp_path: 
     bad_spec = tmp_path / "bad.yaml"
     bad_spec.write_text("not: [valid, agent, spec")
     assert (
-        claude_native._wrapper_spec_startup_instructions(bad_spec)
-        == f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{FALLING_BEHIND_INSTRUCTION}"
+        claude_native._wrapper_spec_startup_instructions(bad_spec) == WORKSPACE_IMAGE_INSTRUCTION
     )
 
 

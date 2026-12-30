@@ -20,9 +20,7 @@ from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.harness_plugins import harness_capabilities
 from omnigent.inner.native_attachments import expand_framework_notices
-from omnigent.models.model_catalog import spec_harness
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
-from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION, supports_queue_notice
 from omnigent.runtime.tool_result_replay import (
     image_omitted_placeholder,
     strip_unparseable_image_output,
@@ -129,14 +127,7 @@ SIDE_REFERENCE_ONLY_INSTRUCTIONS = (
 )
 
 
-def _startup_guidance(harness: str | None) -> list[str]:
-    guidance = [WORKSPACE_IMAGE_INSTRUCTION]
-    if supports_queue_notice(harness):
-        guidance.append(FALLING_BEHIND_INSTRUCTION)
-    return guidance
-
-
-def _framework_instructions_for(spec: AgentSpec, harness: str | None) -> list[str]:
+def _framework_instructions_for(spec: AgentSpec) -> list[str]:
     """
     Framework instructions that apply to every turn of ``spec``.
 
@@ -152,7 +143,6 @@ def _framework_instructions_for(spec: AgentSpec, harness: str | None) -> list[st
     case the prompt must not steer the model toward tools it lacks.
 
     :param spec: The parsed AgentSpec.
-    :param harness: Session harness, including an override when present.
     :returns: The applicable spec-level framework instructions.
     """
     instructions: list[str] = []
@@ -161,7 +151,7 @@ def _framework_instructions_for(spec: AgentSpec, harness: str | None) -> list[st
         instructions.append(SUBAGENT_WAKE_NOTICE_INSTRUCTION)
     if spec.tool_groups.browser:
         instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
-    instructions.extend(_startup_guidance(harness or spec_harness(spec)))
+    instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
     return instructions
 
 
@@ -233,7 +223,6 @@ def build_instructions(
     per_request_instructions: str | None,
     tool_schemas: list[dict[str, Any]],
     *,
-    harness: str | None = None,
     framework_instructions: Sequence[str] = (),
 ) -> str:
     """
@@ -250,7 +239,6 @@ def build_instructions(
     :param tool_schemas: OpenAI-format tool schemas (used
         only for future skill-awareness hinting; currently
         not included in the instructions body).
-    :param harness: Effective session harness, defaulting to the spec.
     :param framework_instructions: Framework-owned additive instructions
         for this turn, appended after user-authored agent/request instructions
         and after the spec-level framework instructions (the sub-agent
@@ -262,7 +250,7 @@ def build_instructions(
     return (
         append_framework_instructions(
             base_instructions,
-            [*_framework_instructions_for(spec, harness), *framework_instructions],
+            [*_framework_instructions_for(spec), *framework_instructions],
         )
         or base_instructions
     )
@@ -273,7 +261,6 @@ def build_instructions_nullable(
     per_request_instructions: str | None,
     tool_schemas: list[dict[str, Any]],
     *,
-    harness: str | None = None,
     framework_instructions: Sequence[str] = (),
 ) -> str | None:
     """Like :func:`build_instructions`, but returns ``None`` instead of seeding
@@ -294,7 +281,7 @@ def build_instructions_nullable(
     base_instructions = "\n\n".join(parts) if parts else None
     return append_framework_instructions(
         base_instructions,
-        [*_framework_instructions_for(spec, harness), *framework_instructions],
+        [*_framework_instructions_for(spec), *framework_instructions],
     )
 
 
@@ -312,21 +299,18 @@ def raw_author_instructions(spec: AgentSpec) -> str | None:
     return None
 
 
-def build_native_startup_instructions(
-    spec: AgentSpec | None, *, harness: str | None = None
-) -> str:
-    """Compose author text and stable guidance for native session startup.
+def build_native_startup_instructions(spec: AgentSpec | None) -> str:
+    """Compose author text and stable image guidance for native session startup.
 
     Startup channels persist across turns, so they must not carry per-turn
     framework metadata or guidance for tools the native harness does not expose.
 
     :param spec: Resolved agent spec, or ``None`` when unavailable.
-    :param harness: The native harness being launched.
-    :returns: Author instructions followed by stable framework guidance.
+    :returns: Author instructions followed by workspace-image guidance.
     """
     authored = raw_author_instructions(spec) if spec is not None else None
     return (
-        append_framework_instructions(authored, _startup_guidance(harness or spec_harness(spec)))
+        append_framework_instructions(authored, (WORKSPACE_IMAGE_INSTRUCTION,))
         or WORKSPACE_IMAGE_INSTRUCTION
     )
 
@@ -391,16 +375,12 @@ def compose_delivered_instructions(
     if delivery is InstructionDelivery.NOT_DELIVERED or undeclared_native:
         return DeliveredInstructions(delivery)
     if delivery is InstructionDelivery.AGENT_STARTUP_ADDITIVE:
-        return DeliveredInstructions(
-            delivery, build_native_startup_instructions(spec, harness=harness)
-        )
+        return DeliveredInstructions(delivery, build_native_startup_instructions(spec))
     schemas = list(tool_schemas)
     if canonicalize_harness(harness) in GATED_COMPOSED_INSTRUCTION_HARNESSES:
-        text = build_instructions_nullable(
-            spec, per_request_instructions, schemas, harness=harness
-        )
+        text = build_instructions_nullable(spec, per_request_instructions, schemas)
     else:
-        text = build_instructions(spec, per_request_instructions, schemas, harness=harness)
+        text = build_instructions(spec, per_request_instructions, schemas)
     return DeliveredInstructions(delivery, text, _skill_listing(spec, schemas))
 
 

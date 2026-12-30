@@ -692,8 +692,8 @@ def _wrapper_spec_startup_instructions(spec_path: Path) -> str:
             spec_path,
             exc_info=True,
         )
-        return build_native_startup_instructions(None, harness="codex-native")
-    return build_native_startup_instructions(spec, harness="codex-native")
+        return build_native_startup_instructions(None)
+    return build_native_startup_instructions(spec)
 
 
 def _run_with_local_server(
