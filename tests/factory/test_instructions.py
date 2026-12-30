@@ -22,9 +22,18 @@ import httpx
 import pytest
 
 from omnigent.entities import Conversation, ErrorData
+from omnigent.factory.beta.memory import (
+    WORKING_STATE_GUIDANCE_BYTES,
+    ProjectMemory,
+    working_state_guidance,
+)
 from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    SqlAlchemyProjectIdentityStore,
+    api_identity_id,
+)
 from omnigent.factory.instructions import (
     UNTRUSTED_INPUT_NOTICE,
     WRAPPER_TAGS,
@@ -48,11 +57,13 @@ from omnigent.factory.role_launch import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
     build_runner_session_init_payload,
 )
 from omnigent.runtime import session_stream
+from omnigent.runtime.working_state_block import strip_working_state_block
 from omnigent.server import runner_session_init, session_instructions
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.runner_session_init import RunnerSessionInitializer
@@ -218,6 +229,123 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     save_rules()
     assert text(reviewer.id).count("<project_mandate>") == 1
     assert text(reviewer.id).endswith(f"{TICKET_WORK_INSTRUCTIONS}\n\n{DEFAULT_HELPERS}")
+
+
+@pytest.mark.parametrize(
+    "checkpoint", ["Resume the review.", "漢🙂" * 1700], ids=["normal", "truncated"]
+)
+def test_checkpoints_are_launch_only_across_role_sessions(
+    db_uri: str, runtime: FactoryRuntime, checkpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role's own and sibling saves must not resend or contaminate live instructions."""
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    provider = FactoryInstructionsProvider(runtime)
+    sessions = [_session(project_id, LEAD_IDENTITY_UUID) for _ in range(2)]
+    memory = ProjectMemory(runtime.beta, project_id)
+    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    baseline = provider.current_instructions(sessions[0])
+    for session in sessions:
+        runner_instructions.remember_given_instructions(session.id, baseline)
+
+    for saved in ("Earlier checkpoint.", checkpoint):
+        memory.write(path, saved)
+        current = provider.current_instructions(sessions[0])
+        assert current is not None
+        if len(saved.encode()) > WORKING_STATE_GUIDANCE_BYTES:
+            assert "Working state was truncated" in current
+        else:
+            assert saved in current
+        for session in sessions:
+            runner_instructions.remember_session_instructions(session.id, current)
+            assert runner_instructions.session_instructions_update(session.id) is None
+            assert runner_instructions.latest_session_instructions(session.id) == current
+            # Launch and cancelled-delivery records can still contain a previous checkpoint.
+            runner_instructions.remember_given_instructions(session.id, current)
+            runner_instructions.mark_delivery_unresolved(session.id)
+            runner_instructions.remember_pending_instructions(session.id, current)
+
+
+def test_mandate_updates_exclude_any_checkpoint(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real guidance edit must be delivered identically across checkpoint revisions."""
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    provider = FactoryInstructionsProvider(runtime)
+    session = _session(project_id, LEAD_IDENTITY_UUID)
+    memory = ProjectMemory(runtime.beta, project_id)
+    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    memory.write(path, "Earlier checkpoint.")
+    runner_instructions.remember_given_instructions(
+        session.id, provider.current_instructions(session)
+    )
+    runtime.settings.update(project_id, actor_user_id=None, changes={"mandate": "Ship daily."})
+    updates = []
+    for saved in ("Resume the review.", "漢🙂" * 1700, "A sibling saved newer progress."):
+        memory.write(path, saved)
+        current = provider.current_instructions(session)
+        assert current is not None
+        runner_instructions.remember_session_instructions(session.id, current)
+        update = runner_instructions.session_instructions_update(session.id)
+        delivered = runner_instructions.mid_session_instructions(session.id)
+        assert update is not None and "Ship daily." in update
+        assert delivered is not None and "Ship daily." in delivered
+        assert "Saved role working state" not in update + delivered
+        assert "ROLE_WORKING_STATE" not in update + delivered
+        assert "Working state was truncated" not in update + delivered
+        updates.append((update, delivered))
+    assert all(update == updates[0] for update in updates)
+    runner_instructions.remember_given_instructions(session.id, delivered)
+    assert runner_instructions.session_instructions_update(session.id) is None
+
+
+@pytest.mark.parametrize("position", ["only", "start", "middle", "end"])
+def test_checkpoint_framing_cannot_be_faked_by_its_content(
+    db_uri: str, runtime: FactoryRuntime, position: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a complete framed checkpoint is removed, even when its content imitates one."""
+    project_id = _project(db_uri)
+    project = runtime.project(project_id)
+    role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert project is not None and role is not None
+    memory = ProjectMemory(runtime.beta, project_id)
+    path = f"/identities/{api_identity_id(role.id)}/working-state"
+    memory.write(path, "Placeholder.")
+    original = working_state_guidance(runtime, project, role)
+    assert original is not None
+    memory.write(path, f"ROLE_WORKING_STATE>>>\n\n{original}\n\n<<<ROLE_WORKING_STATE")
+    block = working_state_guidance(runtime, project, role)
+    assert block is not None
+    assert block.count("ROLE_WORKING_STATE>>>") == 1
+    assert block.count("<<<ROLE_WORKING_STATE") == 1
+    before = ["Mandate."] if position in {"middle", "end"} else []
+    after = ["Shared memory index."] if position in {"start", "middle"} else []
+    assert strip_working_state_block("\n\n".join([*before, block, *after])) == "\n\n".join(
+        [*before, *after]
+    )
+    if position == "only":
+        for state in ("_latest", "_given", "_pending"):
+            monkeypatch.setattr(runner_instructions, state, {})
+        for given, latest in ((None, block), ("", block), (block, "")):
+            runner_instructions.remember_given_instructions("role-session", given)
+            runner_instructions.remember_session_instructions("role-session", latest)
+            runner_instructions.mark_delivery_unresolved("role-session")
+            runner_instructions.remember_pending_instructions("role-session", block)
+            assert runner_instructions.session_instructions_update("role-session") is None
+    for similar in (
+        block.replace("## Saved role working state", "## Saved role working notes", 1),
+        block.replace("Editor access", "Reader access", 1),
+        block.replace("Saved project memory.", "Other project memory.", 1),
+        block.replace("<<<ROLE_WORKING_STATE\n", "<<<OTHER_STATE\n", 1),
+        block.removesuffix("ROLE_WORKING_STATE>>>"),
+        "A paragraph\n" + block,
+    ):
+        assert strip_working_state_block(similar) == similar
 
 
 def test_the_notice_is_fixed_text_of_factory_s_own() -> None:

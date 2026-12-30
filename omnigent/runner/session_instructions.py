@@ -10,6 +10,7 @@ offers a session (``session_skills``) are kept the same way.
 Processes without a launch record after a runner restart wait until their next launch.
 Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
 Terminal-only users receive edits on the next routed message or relaunch.
+Saved working-state checkpoints are launch-only and excluded from mid-session updates.
 An update read by a prompt that a policy or routing hook then blocks arrives with the
 next change, or at the session's next launch.
 """
@@ -27,6 +28,7 @@ from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
+from omnigent.runtime.working_state_block import strip_working_state_block
 
 _latest: dict[str, str] = {}
 _latest_sdk: dict[str, str] = {}
@@ -94,6 +96,11 @@ def latest_session_instructions(session_id: str) -> str | None:
     return _latest.get(session_id) or None
 
 
+def mid_session_instructions(session_id: str) -> str | None:
+    """Return current guidance without the checkpoint reserved for the next launch."""
+    return strip_working_state_block(_latest.get(session_id) or "") or None
+
+
 def claude_sdk_session_instructions(harness: str | None, session_id: str) -> tuple[str, ...]:
     """The saved text a claude-sdk session adds to its instructions, read as its client starts.
 
@@ -142,9 +149,13 @@ def session_instructions_update(session_id: str) -> str | None:
     """Return changed text only for a process this runner knows has the hidden hook."""
     if session_id not in _given:
         return None
-    current = latest_session_instructions(session_id)
+    current = mid_session_instructions(session_id)
+    given = strip_working_state_block(_given[session_id] or "") or None
+    pending = _pending.get(session_id, current)
+    if isinstance(pending, str):
+        pending = strip_working_state_block(pending) or None
     # A cancelled turn may have consumed an edit that has since been reverted.
-    if current == _given[session_id] and current == _pending.get(session_id, current):
+    if current == given and current == pending:
         return None
     return compose_project_instructions_update(current)
 

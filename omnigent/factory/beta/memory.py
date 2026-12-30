@@ -44,6 +44,13 @@ from omnigent.factory.memory_layout import (
 from omnigent.factory.memory_layout import (
     PROJECT_MEMORY_LAYOUT_HELP as PROJECT_MEMORY_LAYOUT_HELP,
 )
+from omnigent.runtime.working_state_block import (
+    WORKING_STATE_HEADING,
+    WORKING_STATE_LABEL,
+    WORKING_STATE_SENTENCE,
+    WORKING_STATE_SOURCE,
+    WORKING_STATE_TRUNCATION_NOTICE,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -89,22 +96,12 @@ def working_state_guidance(
     entry = _entry(doc) if doc is not None else ProjectMemory(runtime.beta, project.id).read(path)
     if entry is None:
         return None
-    prefix = (
-        "## Saved role working state\n"
-        "The following checkpoint was saved in project memory by an earlier session or "
-        "a person with Editor access. Check it against the current ticket board before "
-        "resuming. Save updated progress with Factory's memory_write tool at "
-        f"{path}.\n\n"
-    )
-    label = "ROLE_WORKING_STATE"
-    framed = fenced_data(label, "Saved project memory", entry["text"])
+    prefix = f"{WORKING_STATE_HEADING}\n{WORKING_STATE_SENTENCE.format(path=path)}\n\n"
+    framed = fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, entry["text"])
     if len((prefix + framed).encode()) <= WORKING_STATE_GUIDANCE_BYTES:
         return prefix + framed
-    ending = f"\n{label}>>>"
-    notice = (
-        "\n\nWorking state was truncated. Use Factory's memory_read tool at "
-        f"{path} for the full entry."
-    )
+    ending = f"\n{WORKING_STATE_LABEL}>>>"
+    notice = "\n\n" + WORKING_STATE_TRUNCATION_NOTICE.format(path=path)
     budget = WORKING_STATE_GUIDANCE_BYTES - len((prefix + ending + notice).encode())
     excerpt = framed.removesuffix(ending).encode()[:budget].decode("utf-8", errors="ignore")
     return prefix + excerpt + ending + notice

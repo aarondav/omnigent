@@ -18,10 +18,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.factory.instructions import fenced_data
 from omnigent.harnesses.claude_native import bridge, hook
 from omnigent.inner.datamodel import TerminalEnvSpec
 from omnigent.runner import create_runner_app
 from omnigent.runner import session_instructions as instructions
+from omnigent.runner.native.orchestration import _native_startup_instructions
 from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE, SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime.project_instructions_notice import (
@@ -32,6 +34,13 @@ from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
+from omnigent.runtime.working_state_block import (
+    WORKING_STATE_HEADING,
+    WORKING_STATE_LABEL,
+    WORKING_STATE_SENTENCE,
+    WORKING_STATE_SOURCE,
+)
+from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
@@ -139,6 +148,7 @@ def test_removal_delivery_stays_retryable_until_completed(
     "mode",
     [
         "edit",
+        "checkpoint-edit",
         "undelivered",
         "restart",
         "clear",
@@ -167,6 +177,23 @@ async def test_hidden_update_lifecycle(
     monkeypatch.setattr(instructions, "_retired", set())
     old_text = "Old mandate. 日本語"
     new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
+    expected_text = new_text
+    if mode == "checkpoint-edit":
+        prefix = (
+            f"{WORKING_STATE_HEADING}\n"
+            + WORKING_STATE_SENTENCE.format(path="/identities/reviewer/working-state")
+            + "\n\n"
+        )
+        old_text += (
+            "\n\n"
+            + prefix
+            + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "Earlier checkpoint.")
+        )
+        new_text += (
+            "\n\n"
+            + prefix
+            + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "Latest checkpoint.")
+        )
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation(agent_id="a" * 32).id
     bridge_id = session_id
@@ -447,7 +474,7 @@ async def test_hidden_update_lifecycle(
                 await turn(failed=True)
                 assert instructions.session_instructions_update(session_id) is not None
             await turn()
-            expected = "Newest mandate." if mode in {"restart", "relaunch"} else new_text
+            expected = "Newest mandate." if mode in {"restart", "relaunch"} else expected_text
             if mode == "replace":
                 read_text = Path.read_text
 
@@ -469,6 +496,16 @@ async def test_hidden_update_lifecycle(
                     assert preview in notice
             assert context("instructions-update") == ""
             assert expected in context("startup-context")
+            if mode == "checkpoint-edit":
+                assert instructions._given[session_id] == expected
+                assert instructions.latest_session_instructions(session_id) == new_text
+                spec = AgentSpec(
+                    spec_version=1,
+                    name="claude_code",
+                    instructions="Be concise.",
+                    executor=ExecutorSpec(),
+                )
+                assert new_text in await _native_startup_instructions(spec, None, session_id)
             assert instructions.session_instructions_update(session_id) is None
             await turn()
             assert context("instructions-update") == ""

@@ -212,9 +212,9 @@ from omnigent.runner.session_instructions import (
     claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
-    latest_session_instructions,
     latest_session_skills,
     mark_delivery_unresolved,
+    mid_session_instructions,
     remember_given_instructions,
     remember_pending_instructions,
     remember_sdk_session_instructions,
@@ -8888,7 +8888,7 @@ def create_runner_app(
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
-                given_instructions = latest_session_instructions(conv_id)
+                given_instructions = mid_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
                 if instructions_update and not (
                     publication := claim_instructions_publication(conv_id)
