@@ -1210,7 +1210,7 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
         "agent-full",
         "person-last-slot",
         "automatic-exempt",
-        "all-people-full",
+        "total-full",
         "legacy-person-full",
     ],
 )
