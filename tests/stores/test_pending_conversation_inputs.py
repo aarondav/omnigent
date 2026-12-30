@@ -1454,7 +1454,8 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         # The final read loads failed rows; admission reads only its three required columns.
         assert len(statements) > 1 and all(
             sql.split("FROM", 1)[0].strip()
-            == "SELECT conversation_items.id, conversation_items.created_by, conversation_items.data"
+            == "SELECT conversation_items.id, conversation_items.created_by, "
+            "conversation_items.data"
             for sql, _ in statements[:-1]
         ), statements
     if path == "snapshot":
