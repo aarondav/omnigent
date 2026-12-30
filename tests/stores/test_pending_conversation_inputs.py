@@ -730,6 +730,26 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     )
     assert len(store.list_pending_inputs(session.id)) == MAX_PENDING_INPUTS
     assert store.list_items(session.id).data == []
+    if not db_uri.startswith("sqlite"):
+        return  # The plan check below uses SQLite's EXPLAIN syntax.
+    with store._conv_session("test_pending_query_plan") as db:
+        plan = db.execute(
+            text(
+                "EXPLAIN QUERY PLAN SELECT id FROM conversation_items "
+                "WHERE workspace_id=0 AND conversation_id=:id AND response_id=:response LIMIT 100"
+            ),
+            {"id": bytes.fromhex(session.id), "response": PENDING_INPUT_RESPONSE_ID},
+        ).all()
+    plan_text = str(plan)
+    assert any(
+        index in plan_text
+        for index in (
+            "ix_conversation_items_response_id",
+            "ix_conversation_items_pending_status_position",
+        )
+    ), plan_text
+    assert "ix_conversation_items_conversation_id_position" not in plan_text, plan_text
+    assert "SCAN conversation_items" not in plan_text, plan_text
 
 
 def test_pending_input_probe_matches_its_unbatched_form(db_uri):
