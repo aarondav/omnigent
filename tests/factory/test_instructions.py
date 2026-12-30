@@ -348,6 +348,79 @@ def test_checkpoint_framing_cannot_be_faked_by_its_content(
         assert strip_working_state_block(similar) == similar
 
 
+@pytest.mark.parametrize("closed", [False, True], ids=["unclosed-opener", "complete-block"])
+def test_mandate_updates_survive_checkpoint_framing(
+    db_uri: str, runtime: FactoryRuntime, closed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint framing in a mandate must never hide later guidance edits."""
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    project = runtime.project(project_id)
+    role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert project is not None and role is not None
+    memory = ProjectMemory(runtime.beta, project_id)
+    memory.write(f"/identities/{api_identity_id(role.id)}/working-state", "Resume the review.")
+    block = working_state_guidance(runtime, project, role)
+    assert block is not None
+    opener = "<<<ROLE_WORKING_STATE\n"
+    forged = block if closed else block.partition(opener)[0] + opener
+    mandate = f"Review weekly.\n\n{forged}\n\nKeep the review scoped."
+    runtime.settings.update(project_id, actor_user_id=None, changes={"mandate": mandate})
+    provider = FactoryInstructionsProvider(runtime)
+    session = _session(project_id, role.id)
+    runner_instructions.remember_given_instructions(
+        session.id, provider.current_instructions(session)
+    )
+    runtime.settings.update(
+        project_id,
+        actor_user_id=None,
+        changes={"mandate": mandate.replace("Keep the review scoped.", "Ship daily.")},
+    )
+    current = provider.current_instructions(session)
+    assert current is not None
+    runner_instructions.remember_session_instructions(session.id, current)
+    update = runner_instructions.session_instructions_update(session.id)
+    delivered = runner_instructions.mid_session_instructions(session.id)
+    assert update is not None and "Ship daily." in update
+    assert delivered is not None and "Ship daily." in delivered
+    if closed:
+        assert delivered == current
+        assert current in update
+
+
+def test_bare_checkpoint_heading_does_not_resend_checkpoint(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An earlier bare heading must not stop the real checkpoint from being excluded."""
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    runtime.settings.update(
+        project_id,
+        actor_user_id=None,
+        changes={"mandate": "Review weekly.\n\n## Saved role working state\n\nShip daily."},
+    )
+    memory = ProjectMemory(runtime.beta, project_id)
+    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    memory.write(path, "Earlier checkpoint.")
+    provider = FactoryInstructionsProvider(runtime)
+    session = _session(project_id, LEAD_IDENTITY_UUID)
+    runner_instructions.remember_given_instructions(
+        session.id, provider.current_instructions(session)
+    )
+    memory.write(path, "Resume the review.")
+    current = provider.current_instructions(session)
+    assert current is not None and "Resume the review." in current
+    runner_instructions.remember_session_instructions(session.id, current)
+    assert runner_instructions.session_instructions_update(session.id) is None
+    delivered = runner_instructions.mid_session_instructions(session.id)
+    assert delivered is not None and "Ship daily." in delivered
+    assert "Resume the review." not in delivered
+
+
 def test_the_notice_is_fixed_text_of_factory_s_own() -> None:
     assert hashlib.sha256(UNTRUSTED_INPUT_NOTICE.encode()).hexdigest() == NOTICE_SHA256
     # It names no wrapper and opens no tag, so it never needs defusing.
