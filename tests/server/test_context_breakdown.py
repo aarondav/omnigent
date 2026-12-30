@@ -524,7 +524,9 @@ def test_breakdown_estimates_the_composed_prompt_and_lists_selected_tools() -> N
     )
 
     prompt = _category(breakdown, "system_prompt")
-    assert prompt.tokens == estimate_text_tokens(build_instructions(spec, None, []))
+    assert prompt.tokens == estimate_text_tokens(
+        build_instructions(spec, None, [], harness="claude-sdk")
+    )
     assert (prompt.source, prompt.origin) == ("estimated", "server")
     assert prompt.detail == "Agent instructions and Omnigent guidance"
     # The runner composes without tool schemas, so the prompt carries no skill listing.
@@ -566,7 +568,7 @@ def test_breakdown_lists_skills_only_when_the_prompt_carries_the_listing() -> No
         "estimated",
     )
     # The listing is part of the composed prompt, so the two rows add up to it.
-    composed = build_instructions(spec, None, [_LOAD_SKILL_SCHEMA])
+    composed = build_instructions(spec, None, [_LOAD_SKILL_SCHEMA], harness="openai-agents")
     assert listing in composed
     prompt_tokens = _category(injected, "system_prompt").tokens
     assert prompt_tokens is not None
@@ -603,8 +605,8 @@ def test_breakdown_system_prompt_sizes_the_delivered_instructions(
 ) -> None:
     spec = _spec()
     expected = {
-        "composed": estimate_text_tokens(build_instructions(spec, None, [])),
-        "startup": estimate_text_tokens(build_native_startup_instructions(spec)),
+        "composed": estimate_text_tokens(build_instructions(spec, None, [], harness=harness)),
+        "startup": estimate_text_tokens(build_native_startup_instructions(spec, harness=harness)),
         None: None,
     }[tokens_of]
 
@@ -783,7 +785,7 @@ def test_breakdown_reflects_native_harness_prompt_and_attachment_paths() -> None
     )
 
     assert _category(breakdown, "system_prompt").tokens == estimate_text_tokens(
-        build_native_startup_instructions(spec)
+        build_native_startup_instructions(spec, harness="claude-native")
     )
     # A native CLI receives every attachment as a path, uploaded or sent as a data URI.
     rows = [

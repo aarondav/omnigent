@@ -14,7 +14,11 @@ from cachetools import LRUCache
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.harness_plugins import harness_capabilities
-from omnigent.inner.native_attachments import framework_context_ids, framework_text_notice_block
+from omnigent.inner.native_attachments import (
+    framework_context_ids,
+    framework_text_notice_block,
+    is_harness_command,
+)
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 WAITING_COUNT = 5
@@ -87,14 +91,12 @@ class RoleBacklog:
         harness: str | None,
     ) -> list[dict[str, Any]]:
         """Add transient context without changing saved messages or their authority."""
-        from omnigent.server.message_sender import _is_harness_command
-
         capabilities = harness_capabilities().get(harness or "")
         if (
             not conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
             or capabilities is None
             or not capabilities.factory_backlog_notes
-            or _is_harness_command(content, harness)
+            or is_harness_command(content, harness)
             or (harness == "claude-native" and conversation.live_status in ("running", "waiting"))
         ):
             return content

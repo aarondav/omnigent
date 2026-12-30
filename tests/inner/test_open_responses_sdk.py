@@ -377,6 +377,12 @@ class TestOpenResponsesExecutor(unittest.TestCase):
         self.assertNotIn(payload, output)
 
     def test_simple_text_response(self):
+        from omnigent.runtime.queue_notice import queue_content
+
+        note = "Queue: 2 waiting, the oldest for 1 min."
+        original = [{"type": "input_text", "text": "hello"}]
+        content = queue_content("open-responses", original, note)
+
         async def _t():
             @dataclass
             class FakeTextDeltaEvent:
@@ -402,12 +408,16 @@ class TestOpenResponsesExecutor(unittest.TestCase):
             events = [
                 e
                 async for e in executor.run_turn(
-                    [{"role": "user", "content": "hello"}],
+                    [{"role": "user", "content": content}],
                     [],
                     "You are helpful.",
                     ExecutorConfig(model="gpt-5.3-codex"),
                 )
             ]
+            context, user = executor._client.responses.last_kwargs["input"]
+            self.assertEqual(context["role"], "system")
+            self.assertEqual(context["content"], [{"type": "input_text", "text": note}])
+            self.assertEqual(user["content"], original)
             self.assertIsInstance(events[0], TextChunk)
             self.assertEqual(events[0].text, "Hello ")
             self.assertIsInstance(events[1], TextChunk)

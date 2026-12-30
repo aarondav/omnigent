@@ -173,6 +173,7 @@ from omnigent.runtime.policies.builder import (
 )
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.queue_limits import InputClass
+from omnigent.runtime.queue_notice import queue_snapshot
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, session_pull_requests, shutdown_state
@@ -10299,6 +10300,14 @@ async def _forward_native_terminal_message(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if event.get("pending_id") and harness in ("claude-native", "codex-native"):
+        snapshot = queue_snapshot(
+            waiting_inputs,
+            pending_inputs.snapshot_waiting(session_id),
+            event.get("stable_id") or event["pending_id"],
+        )
+        if waiting_inputs or snapshot["waiting"]:
+            event["_queue_snapshot"] = snapshot
     backlog_note_pending = False
     if (
         native_stream_recovery_supported
@@ -11497,6 +11506,11 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
+    runner_body.pop("_queue_snapshot", None)
+    if waiting_inputs and startup_input_id is not None:
+        runner_body["_queue_snapshot"] = queue_snapshot(
+            waiting_inputs, pending_inputs.snapshot_waiting(session_id), startup_input_id
+        )
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming

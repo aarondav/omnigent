@@ -141,6 +141,7 @@ class HarnessCapabilities:
     :param instruction_delivery: Whether and how ``AgentSpec.instructions``
         reach the vendor agent. Defaults to ``UNKNOWN`` for undeclared/
         third-party harnesses.
+    :param queue_backlog_notice: Receives hidden queue context at message handoff.
     :param factory_backlog_notes: Receives transient Factory backlog recovery context.
     :param connection_delivery_notices: Gets a connection delivery's notice, as each
         message it's sent is its own prompt.
@@ -183,6 +184,7 @@ class HarnessCapabilities:
     automatic_task_changes: bool | None = None
     workspace_trust_preanswered: bool | None = None
     factory_role_mode: str | None = None
+    queue_backlog_notice: bool = False
     factory_backlog_notes: bool = False
     connection_delivery_notices: bool = False
     parent_answerable_questions: bool = False
@@ -212,6 +214,7 @@ class HarnessCapabilities:
             **({"automatic_task_changes": True} if self.automatic_task_changes else {}),
             **({"workspace_trust_preanswered": True} if self.workspace_trust_preanswered else {}),
             "factory_role_mode": self.factory_role_mode,
+            **({"queue_backlog_notice": True} if self.queue_backlog_notice else {}),
             **({"factory_backlog_notes": True} if self.factory_backlog_notes else {}),
             **({"connection_delivery_notices": True} if self.connection_delivery_notices else {}),
         }

@@ -584,7 +584,7 @@ class HostSessionRecoverer:
             return
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
-        await startup._deliver(self.app, conv.id, head)
+        await startup._deliver(self.app, conv.id, head, waiting_inputs=queued)
 
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery

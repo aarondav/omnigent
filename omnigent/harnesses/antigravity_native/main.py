@@ -1062,7 +1062,11 @@ async def _write_cli_startup_instructions(
             if entry is not None and isinstance(sub_agent_name, str) and sub_agent_name:
                 entry = _resolve_sub_agent_spec_entry(entry, sub_agent_name)
             instructions = await _native_startup_instructions(
-                entry, client, session_id, workspace=Path.cwd().resolve()
+                entry,
+                client,
+                session_id,
+                harness="antigravity-native",
+                workspace=Path.cwd().resolve(),
             )
     except (
         httpx.HTTPError,
@@ -1084,7 +1088,7 @@ async def _write_cli_startup_instructions(
             "Continuing with framework guidance; retry the launch to apply your instructions.",
             err=True,
         )
-        instructions = _native_startup_instructions_from_spec(None)
+        instructions = _native_startup_instructions_from_spec(None, harness="antigravity-native")
     try:
         await asyncio.to_thread(write_agent_instructions, bridge_dir, instructions)
     except (OSError, ValueError) as error:

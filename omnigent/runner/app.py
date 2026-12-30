@@ -5854,6 +5854,10 @@ def create_runner_app(
         _active_turns[conv_id] = None
         _compaction_stopped_turns.discard(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
+        if isinstance(body, _TurnMessage):
+            body.delivering.update(
+                item.queue_id for item in turn_inputs if isinstance(item, _TurnMessage)
+            )
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
         note_message_turn_started(conv_id, _turn_bind_epoch[conv_id])
@@ -8005,13 +8009,14 @@ def create_runner_app(
             _authored_bg = raw_author_instructions(cached_spec) is not None
             if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 instructions = build_instructions_nullable(
-                    cached_spec, _raw_per_request_instructions, []
+                    cached_spec, _raw_per_request_instructions, [], harness=harness_name
                 )
             else:
                 instructions = build_instructions(
                     cached_spec,
                     _raw_per_request_instructions,
                     [],
+                    harness=harness_name,
                     framework_instructions=claude_sdk_session_instructions(harness_name, conv),
                 )
             # Warn once per (conversation, harness, delivery) if the agent has
@@ -8830,7 +8835,7 @@ def create_runner_app(
                         _ic_ds = InstructionComposition(
                             authored_present=_authored_ds,
                             composed=build_instructions_nullable(
-                                _instr_spec_ds, _per_req_instr, []
+                                _instr_spec_ds, _per_req_instr, [], harness=harness_name
                             ),
                         )
                         # Gated harnesses get nullable — skip the fallback literal.
@@ -8845,6 +8850,7 @@ def create_runner_app(
                                     _instr_spec_ds,
                                     _per_req_instr,
                                     [],
+                                    harness=harness_name,
                                     framework_instructions=claude_sdk_session_instructions(
                                         harness_name, conv_id
                                     ),
@@ -8885,6 +8891,11 @@ def create_runner_app(
             )
             if not _owns_live_turn():
                 return
+            source = _turn_message_bodies.get(conv_id) if dispatch is not None else body
+            if isinstance(source, _TurnMessage):
+                event_body = source.with_queue_notice(
+                    harness_name, event_body, _session_message_buffers.get(conv_id, ())
+                )
             instructions_update = None
             given_instructions = None
             if harness_name == "claude-native" and body.get("role", "user") == "user":
@@ -10238,6 +10249,17 @@ def create_runner_app(
                             ),
                         },
                     )
+                # Earlier forwards may still await a transcript echo. Count them only
+                # while they remain in the runner buffer.
+                if message_body.waiting:
+                    for queued in _session_message_buffers.get(conversation_id, ()):
+                        if isinstance(queued, _TurnMessage):
+                            message_body.waiting.pop(queued.queue_id, None)
+                    taken = _turn_pending_ids.get(conversation_id)
+                    if taken is not None:
+                        for identity in list(message_body.waiting):
+                            if identity in taken or f"stable:{identity}" in taken.stored:
+                                message_body.waiting.pop(identity)
                 _raw_content = message_body.get("content")
                 if isinstance(_raw_content, list):
                     message_body["content"] = await _resolve_forwarded_message_content(
@@ -10274,7 +10296,11 @@ def create_runner_app(
                             _hc = await process_manager.get_client(conversation_id, "any")
                             _injection_resp = await _hc.post(
                                 f"/v1/sessions/{conversation_id}/events",
-                                json=message_body,
+                                json=message_body.with_queue_notice(
+                                    _session_harness_name(conversation_id),
+                                    message_body,
+                                    _session_message_buffers[conversation_id],
+                                ),
                                 timeout=5.0,
                             )
                             if _injection_resp.status_code >= 400:

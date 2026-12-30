@@ -35,6 +35,7 @@ from omnigent.harnesses.codex_native.bridge import (
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.runtime.queue_notice import FALLING_BEHIND_INSTRUCTION
 from omnigent.spec import load
 
 # The default-stance auto-review override normalize_codex_permission_launch_args
@@ -9169,7 +9170,7 @@ def test_wrapper_spec_startup_instructions_resolves_prompt(tmp_path: Path) -> No
     result = codex_native._wrapper_spec_startup_instructions(spec_path)
     assert result is not None
     assert "Codex is running in the session terminal" in result
-    assert result.endswith(WORKSPACE_IMAGE_INSTRUCTION)
+    assert result.endswith(f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{FALLING_BEHIND_INSTRUCTION}")
 
 
 @pytest.mark.asyncio
@@ -9211,7 +9212,10 @@ def test_wrapper_spec_startup_instructions_degrades_on_malformed_spec(tmp_path: 
     """A malformed wrapper spec must not block the terminal launch."""
     bad_spec = tmp_path / "bad.yaml"
     bad_spec.write_text("not: [valid, agent, spec")
-    assert codex_native._wrapper_spec_startup_instructions(bad_spec) == WORKSPACE_IMAGE_INSTRUCTION
+    assert (
+        codex_native._wrapper_spec_startup_instructions(bad_spec)
+        == f"{WORKSPACE_IMAGE_INSTRUCTION}\n\n{FALLING_BEHIND_INSTRUCTION}"
+    )
 
 
 @pytest.mark.asyncio

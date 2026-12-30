@@ -1014,11 +1014,28 @@ async def test_a_delivered_saved_input_logs_no_http_status(
     try:
         session_id = await _create(env)
         entry = _bind(env, session_id)
+        followup = NewConversationItem(
+            type="message",
+            response_id=PENDING_INPUT_RESPONSE_ID,
+            status="in_progress",
+            data=MessageData(**_INPUT["data"]),
+        )
+        waiting = [entry, *env.conv_store.append(session_id, [followup])]
         observer = observe_activity()
 
-        await env.app.state.startup_inputs._deliver(env.app, session_id, entry)
-
-        assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+        with recorded_statements(
+            engines=[env.conv_store._conv_engine], own_work_only=True
+        ) as statements:
+            await env.app.state.startup_inputs._deliver(
+                env.app, session_id, entry, waiting_inputs=waiting
+            )
+        reads = [
+            sql for sql in statements if sql.startswith("SELECT ") and "conversation_items" in sql
+        ]
+        assert len(reads) == 3, reads
+        [turn] = [event for event in forwarded if event.get("type") == "message"]
+        assert turn["content"] == _INPUT["data"]["content"]
+        assert turn["_queue_snapshot"]["waiting"] == {waiting[1].id: waiting[1].created_at}
         (delivered,) = observer.named("session.input")
         assert (delivered.session_id, delivered.http_status) == (session_id, None)
         assert delivered.attributes["outcome"] == "accepted"

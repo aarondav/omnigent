@@ -959,6 +959,13 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
     # as its latest user text, in order (snapshotted at stream time — see
     # turn_latest_texts). Collapse (the bug) would yield a single
     # continuation whose latest text is "4", dropping 2 and 3.
+    from omnigent.inner.native_attachments import framework_notices
+
+    for body, remaining in zip(hc.posted_bodies[1:], [2, 1, 0], strict=True):
+        notes = [note for item in body["content"] for note in framework_notices(item["content"])]
+        assert len(notes) == int(remaining > 0)
+        if remaining:
+            assert notes[0].startswith(f"Queue: {remaining} waiting, the oldest for ")
     continuation_latest = hc.turn_latest_texts[1:]
     assert continuation_latest == ["2", "3", "4"], (
         f"expected one continuation turn per buffered message delivering "

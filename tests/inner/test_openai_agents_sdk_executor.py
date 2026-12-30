@@ -735,6 +735,12 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
         )
 
     def test_streams_text_and_tool_events(self):
+        from omnigent.runtime.queue_notice import queue_content
+
+        note = "Queue: 2 waiting, the oldest for 1 min."
+        original = [{"type": "input_text", "text": "hello"}]
+        content = queue_content("openai-agents", original, note)
+
         async def _t():
             _FakeRunner.last_calls = []
             _FakeRunner.next_result = _FakeResult(
@@ -758,12 +764,16 @@ class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
                 events = [
                     e
                     async for e in executor.run_turn(
-                        [{"role": "user", "content": "hi", "session_id": "s1"}],
+                        [{"role": "user", "content": content, "session_id": "s1"}],
                         [{"name": "add", "description": "Add", "parameters": {"type": "object"}}],
                         "Be helpful.",
                     )
                 ]
 
+            context, user = _FakeRunner.last_calls[0]["input"]
+            self.assertEqual(context["role"], "system")
+            self.assertEqual(context["content"], [{"type": "input_text", "text": note}])
+            self.assertEqual(user["content"], original)
             self.assertIsInstance(events[0], TextChunk)
             self.assertEqual(events[0].text, "Hello ")
             self.assertIsInstance(events[1], ToolCallRequest)

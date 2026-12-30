@@ -10117,8 +10117,12 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
     from omnigent.factory.backlog import RECOVERY_GUIDANCE
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.native_attachments import framework_text_notice_block
+    from omnigent.runtime.queue_notice import queue_content
 
-    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    note = "Queue: 2 waiting, the oldest for 1 min."
+    original = queue_content(
+        "claude-sdk", [{"type": "input_text", "text": "Read the waiting ticket"}], note
+    )
     model_context = []
     model_input = []
     fake_sdk = _make_recovery_fake_sdk()
@@ -10169,6 +10173,7 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
         assert complete.framework_context_injected is True
         assert complete.framework_context_ids == ["context_example"]
         assert RECOVERY_GUIDANCE in "\n".join(model_context)
+        assert note in "\n".join(model_context)
         assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
     finally:
         await executor.close()

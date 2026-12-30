@@ -2691,6 +2691,37 @@ def test_resize_notice_and_framework_context_preserve_native_input(
     }
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_queue_notice_is_advisory(tmp_path, monkeypatch, timeout, caplog):
+    from omnigent.runtime.queue_notice import queue_content
+
+    note = "Queue: 2 waiting, the oldest for 1 min."
+    calls = {}
+
+    class Client(_FakeCodexNativeClient):
+        async def request(self, method, params=None):
+            calls[method] = params
+            if timeout and method == "thread/inject_items":
+                raise TimeoutError()
+            return await super().request(method, params)
+
+    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server.CodexAppServerClient", Client)
+    _start_state(tmp_path)
+    content = queue_content("codex-native", [{"type": "input_text", "text": "hello"}], note)
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+    caplog.set_level("DEBUG", logger=codex_native_executor.__name__)
+    events = [
+        event async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
+    ]
+    assert any(isinstance(event, TurnComplete) for event in events), events
+    [context] = calls["thread/inject_items"]["items"]
+    assert context["role"] == "developer"
+    assert context["content"] == [{"type": "input_text", "text": note}]
+    assert calls["turn/start"]["input"] == [{"type": "text", "text": "hello"}]
+    if timeout:
+        assert "queue notice" in caplog.text
+
+
 def test_resize_paths_preserve_multiple_images_and_cached_originals(tmp_path: Path) -> None:
     from omnigent.inner.codex_native_executor import _content_to_input_items
     from omnigent.inner.native_attachments import framework_notice_block

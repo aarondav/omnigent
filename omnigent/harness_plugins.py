@@ -377,6 +377,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         workspace_trust_preanswered=True,
         # Role automation create and update delegate to server review.
         factory_role_mode="default",
+        queue_backlog_notice=True,
         factory_backlog_notes=True,
         connection_delivery_notices=True,
         parent_answerable_questions=True,
@@ -400,6 +401,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # Trust set pre-launch: _trust_codex_project (codex_native/app_server.py).
         workspace_trust_preanswered=True,
         factory_role_mode="approve-for-me",
+        queue_backlog_notice=True,
         factory_backlog_notes=True,
         parent_answerable_questions=True,
     ),
@@ -643,6 +645,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # Role automation create and update share native server review.
         # Runs roles without a launch mode; claude-native carries the native default.
         factory_role_mode=None,
+        queue_backlog_notice=True,
         factory_backlog_notes=True,
         # The SDK can merge buffered messages into one prompt that a delivery's notice would cover.
         connection_delivery_notices=False,
@@ -697,6 +700,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
+        queue_backlog_notice=True,
         factory_backlog_notes=True,
     ),
     "cursor": _C(
@@ -816,6 +820,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
+        queue_backlog_notice=True,
     ),
 }
 

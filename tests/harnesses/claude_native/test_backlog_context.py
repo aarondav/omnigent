@@ -75,6 +75,10 @@ async def test_backlog_notice_preserves_the_native_prompt(tmp_path, monkeypatch,
         conversation.created_at,
     )
     content = await backlog.content(conversation, original, (), "claude-native")
+    from omnigent.runtime.queue_notice import queue_content
+
+    note = "Queue: 2 waiting, the oldest for 1 min."
+    content = queue_content("claude-native", content, note)
     events = [
         event async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
     ]
@@ -85,11 +89,12 @@ async def test_backlog_notice_preserves_the_native_prompt(tmp_path, monkeypatch,
     assert all(note.accepted_at > 0 for note in backlog.notes.values())
     assert all(not stall.noted_at for stall in backlog.stalls.values())
     assert complete.framework_context_injected is None
-    expected = framework_notices(content)[0] if consume_context else ""
+    expected = "\n\n".join(framework_notices(content)) if consume_context else ""
     assert model_context == [expected]
     assert (tmp_path / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).exists() is (not consume_context)
     if consume_context:
         assert RECOVERY_GUIDANCE in model_context[0]
+        assert note in model_context[0]
     assert terminal.text == "Read the waiting ticket"
 
     # Live prompts are queued by Claude; a written notice cannot be paired safely.

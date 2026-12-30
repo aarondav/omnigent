@@ -552,7 +552,13 @@ def record(
 def _waiting_entries_locked(conversation_id: str, now: float) -> Iterable[WaitingInput]:
     for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
         if not entry.interrupted:
-            yield WaitingInput(entry.sender_class, entry.created_by, entry.stable_id)
+            yield WaitingInput(
+                entry.sender_class,
+                entry.created_by,
+                entry.stable_id,
+                entry.pending_id,
+                entry.input_enqueued_at_ms,
+            )
 
 
 def _count_waiting_locked(conversation_id: str, now: float) -> WaitingInputs:

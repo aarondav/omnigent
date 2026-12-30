@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 import pydantic
 
 from omnigent.databricks_ai_gateway import gateway_request_tag_headers
+from omnigent.inner.native_attachments import expand_framework_notices
 from omnigent.llms.adapters._content import redact_inline_data_uris
 from omnigent.models import model_catalog
 from omnigent.spec.types import RetryPolicy
@@ -607,11 +608,13 @@ class OpenResponsesExecutor(Executor):
         for key in _SESSION_ONLY_EXECUTOR_EXTRA_KEYS:
             extra.pop(key, None)
         kwargs.update(extra)
+        # Keep transient system context out of the local replay history.
+        expanded = expand_framework_notices(delta_input_items)
         if self._supports_previous_response_id and state.previous_response_id:
             kwargs["previous_response_id"] = state.previous_response_id
-            request_input = delta_input_items
+            request_input = expanded
         else:
-            request_input = state.conversation_items + delta_input_items
+            request_input = state.conversation_items + expanded
         kwargs["input"] = request_input
 
         # ── LLM_REQUEST policy evaluation ────────────────────────
@@ -674,7 +677,7 @@ class OpenResponsesExecutor(Executor):
                 )
                 self._supports_previous_response_id = False
                 kwargs.pop("previous_response_id", None)
-                kwargs["input"] = state.conversation_items + delta_input_items
+                kwargs["input"] = state.conversation_items + expanded
                 try:
                     response_or_stream = await run_sync_on_thread(
                         self._client.responses.create, **kwargs
@@ -882,7 +885,9 @@ class OpenResponsesExecutor(Executor):
             state.previous_response_id = response.id
 
         if delta_input_items:
-            state.conversation_items.extend(deepcopy(delta_input_items))
+            state.conversation_items.extend(
+                deepcopy(item) for item in expanded if item.get("role") != "system"
+            )
         response_output = _normalize_response_output_items(response.output)
         if response_output:
             state.conversation_items.extend(response_output)

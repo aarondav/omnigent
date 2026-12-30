@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, overload
@@ -28,6 +29,7 @@ from omnigent.inner.sandbox import HarnessSandboxValidationError
 from omnigent.models.model_resolver import ModelResolutionError
 from omnigent.process_logging import process_log_reference
 from omnigent.runner.native import ResolvedSpec
+from omnigent.runtime.queue_notice import queue_content, queue_note
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -43,6 +45,34 @@ class _TurnMessage(dict[str, Any]):
     def __init__(self, body: _JsonObject, scheduled_run: ScheduledRunLogContext | None) -> None:
         super().__init__(body)
         self.scheduled_run = scheduled_run
+        snapshot = self.pop("_queue_snapshot", {})
+        self.queue_id = (
+            snapshot.get("id")
+            or self.get("stable_id")
+            or self.get("pending_id")
+            or self.get("persisted_item_id")
+            or str(id(self))
+        )
+        self.enqueued_at = (
+            snapshot.get("created_at") or self.get("input_enqueued_at_ms", 0) / 1000 or time.time()
+        )
+        self.waiting: dict[str, float] = snapshot.get("waiting", {})
+        self.cap = snapshot.get("cap")
+        self.delivering = {self.queue_id}
+
+    def with_queue_notice(
+        self, harness: str | None, event: _JsonObject, buffer: Sequence[_JsonObject]
+    ) -> _JsonObject:
+        """Use the newest server snapshot plus the runner's remaining buffer."""
+        remaining = [item for item in buffer if isinstance(item, _TurnMessage)]
+        latest = remaining[-1] if remaining else self
+        waiting = dict(latest.waiting)
+        for item in remaining:
+            waiting[item.queue_id] = item.enqueued_at
+        note = queue_note(waiting, delivering=self.delivering, cap=latest.cap, now=time.time())
+        if not note:
+            return event
+        return {**event, "content": queue_content(harness, event.get("content"), note)}
 
 
 def _message_scheduled_run(body: Mapping[str, Any] | None) -> ScheduledRunLogContext | None:

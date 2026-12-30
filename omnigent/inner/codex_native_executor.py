@@ -1799,13 +1799,10 @@ async def _inject_framework_context(
     client: CodexAppServerClient, state: CodexNativeBridgeState, content: object
 ) -> bool:
     """Keep server-written context out of the native user's prompt and transcript echo."""
-    notices = (
-        framework_notices(
-            [block for block in content if isinstance(block, dict) and "context" in block]
-        )
-        if isinstance(content, list)
-        else []
-    )
+    if not isinstance(content, list):
+        return False
+    blocks = [block for block in content if isinstance(block, dict) and "context" in block]
+    notices = framework_notices(blocks)
     if not notices:
         return False
     try:
@@ -1823,12 +1820,15 @@ async def _inject_framework_context(
                     ],
                 },
             )
-    except CodexAppServerResponseError as exc:
-        _logger.warning(
-            "Codex rejected framework context injection; continuing without it: %s", exc
-        )
-        return False
     except (TimeoutError, OSError, RuntimeError, WebSocketException) as exc:
+        if all(block.get("queue_backlog") is True for block in blocks):
+            _logger.debug("Could not inject queue notice", exc_info=True)
+            return False
+        if isinstance(exc, CodexAppServerResponseError):
+            _logger.warning(
+                "Codex rejected framework context injection; continuing without it: %s", exc
+            )
+            return False
         raise _CodexNativeInputUndelivered(
             CodexStartupFailure(
                 message="Codex did not confirm this message's context, so the message "

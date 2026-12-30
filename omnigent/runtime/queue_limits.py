@@ -64,6 +64,8 @@ class WaitingInput:
     sender_class: InputClass
     created_by: str | None
     stable_id: str | None
+    pending_id: str | None = None
+    input_enqueued_at_ms: int | None = None
 
 
 @dataclass
