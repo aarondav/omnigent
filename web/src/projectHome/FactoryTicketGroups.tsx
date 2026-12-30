@@ -33,6 +33,7 @@ import {
   getTicketCounts,
   listCellTickets,
   TICKET_COUNTS_MAX_LANES,
+  type TicketSort,
   type TicketActions,
   type FactoryStage,
   type FactoryWorkRules,
@@ -51,6 +52,7 @@ import {
   BOARD_MENU_TRIGGER_ON_CLASS,
   LANE_DIVIDER_CLASS,
 } from "./factoryBoardStyles";
+import { sortTicketsByPriority } from "./FactoryTicketPriority";
 import { StageBadge } from "./FactoryStageAppearance";
 import { ticketLaneLabel as laneLabel, ticketLaneQuery, ticketLanes } from "./factoryTicketLanes";
 import type { ticketFilterRestrictions } from "./factoryTicketFilters";
@@ -156,6 +158,7 @@ export function TicketGroupMenu({
 
 /** The stage columns split into the server's lanes for *group*. */
 export function FactoryTicketGroups({
+  sort,
   actions,
   viewerId,
   projectId,
@@ -169,6 +172,7 @@ export function FactoryTicketGroups({
   renderCards,
   overlayClearance,
 }: {
+  sort?: TicketSort;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -332,6 +336,7 @@ export function FactoryTicketGroups({
         )}
         {lanes.map((lane, index) => (
           <GroupLane
+            sort={sort}
             actions={actions}
             viewerId={viewerId}
             key={lane.value}
@@ -368,6 +373,7 @@ export function FactoryTicketGroups({
 }
 
 function GroupLane({
+  sort,
   actions,
   viewerId,
   projectId,
@@ -382,6 +388,7 @@ function GroupLane({
   onRefused,
   renderCards,
 }: {
+  sort?: TicketSort;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -455,6 +462,7 @@ function GroupLane({
         <div className="grid gap-4 px-2 pb-2" style={columns}>
           {stages.map((stage) => (
             <GroupCell
+              sort={sort}
               actions={actions}
               viewerId={viewerId}
               key={stage.id}
@@ -502,6 +510,7 @@ function FinishedCell({
 
 /** One lane's tickets in one stage, with its own cursor. */
 function GroupCell({
+  sort,
   actions,
   viewerId,
   projectId,
@@ -513,6 +522,7 @@ function GroupCell({
   onRefused,
   renderCards,
 }: {
+  sort?: TicketSort;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -537,10 +547,10 @@ function GroupCell({
   });
   useReportRefusal(cell.error, onRefused, group);
   const pages = cell.data?.pages;
-  const tickets = useMemo(
-    () => (empty ? [] : (pages?.flatMap((page) => page.data) ?? [])),
-    [empty, pages],
-  );
+  const tickets = useMemo(() => {
+    const loaded = empty ? [] : (pages?.flatMap((page) => page.data) ?? []);
+    return sort === "priority" ? sortTicketsByPriority(loaded) : loaded;
+  }, [empty, pages, sort]);
   let content: ReactNode = renderCards(
     tickets,
     // A page can come back short while the cell has more.

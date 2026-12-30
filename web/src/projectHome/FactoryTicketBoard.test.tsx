@@ -75,6 +75,7 @@ import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { approvedText } from "./factoryTicketLabels";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import { sortTicketsByPriority } from "./FactoryTicketPriority";
 import { FactoryTicketBoard } from "./FactoryTicketBoard";
 import {
   readSavedTicketFilters,
@@ -16461,3 +16462,27 @@ it.each([false, true])(
     client.clear();
   },
 );
+
+it("sorts ticket priority levels stably with No priority and invalid values last", () => {
+  const rows = [0, 4, undefined, 2, 1, -1, 3, 1, 5, NaN, 1.5, Infinity, 0].map(
+    (priority, index) => ({ id: String(index), priority }),
+  );
+  const original = [...rows];
+  expect(sortTicketsByPriority(rows).map((row) => row.id)).toEqual([
+    "4",
+    "7",
+    "3",
+    "6",
+    "1",
+    "0",
+    "12",
+    "2",
+    "5",
+    "8",
+    "9",
+    "10",
+    "11",
+  ]);
+  expect(rows).toEqual(original);
+  expect(sortTicketsByPriority([])).toEqual([]);
+});

@@ -28,6 +28,14 @@ export function isTicketPriority(priority: Ticket["priority"]): priority is Prio
   );
 }
 
+export function sortTicketsByPriority<T extends Pick<Ticket, "priority">>(
+  tickets: readonly T[],
+): T[] {
+  const rank = (priority: Ticket["priority"]) =>
+    isTicketPriority(priority) ? (priority === 0 ? 5 : priority) : 6;
+  return [...tickets].sort((left, right) => rank(left.priority) - rank(right.priority));
+}
+
 export function TicketPriorityIcon({
   priority,
   className,

@@ -54,8 +54,15 @@ Low, then No priority, newest creation time first within a level. Change a ticke
 priority and its card moves when the board refreshes. Unread markers and card
 behavior stay the same. Default restores the existing order.
 
-Kind, Owner, Needs filters, search and grouping pause Priority; the menu explains
-what to clear. Clearing them resumes the saved choice with fresh first pages.
+Priority also works with Kind, Owner and Needs filters, search, and grouping.
+Each group cell or filtered column sorts its loaded cards by priority, keeping
+server order within a level. Search sorts the same way, with an exact ticket-number
+match first. These views send the same requests as Default, without an order
+parameter. Plain stage columns still use server priority order.
+
+Only loaded cards are sorted in filtered, grouped and search views. The existing
+Show more control loads another page, which can bring in a higher-priority card.
+No extra pages are fetched to fill out the priority order.
 
 ### Read-state API
 

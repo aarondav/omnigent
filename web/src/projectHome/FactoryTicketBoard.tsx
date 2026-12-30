@@ -161,7 +161,7 @@ import {
   useReviewerSetupNeeded,
 } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
-import { isTicketPriority } from "./FactoryTicketPriority";
+import { sortTicketsByPriority, isTicketPriority } from "./FactoryTicketPriority";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 import { TicketSortMenu } from "./FactoryTicketSortMenu";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
@@ -2026,20 +2026,7 @@ export function FactoryTicketBoard({
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
-  const priorityDisabledReason =
-    searchTerm !== ""
-      ? "Clear search to sort by priority"
-      : actions.kind !== undefined
-        ? actions.needs
-          ? "Clear the Kind and Needs filters to sort by priority"
-          : "Clear the Kind filter to sort by priority"
-        : actions.needs || actions.owner !== undefined
-          ? "Clear the Owner and Needs filters to sort by priority"
-          : group !== null
-            ? "Clear grouping to sort by priority"
-            : undefined;
-  const sort =
-    !priorityDisabledReason && chosenSort.scope === sortScope ? chosenSort.value : undefined;
+  const sort = chosenSort.scope === sortScope ? chosenSort.value : undefined;
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
     enabled: actions.kind === undefined,
@@ -2228,7 +2215,6 @@ export function FactoryTicketBoard({
           )}
           <TicketSortMenu
             sort={sort}
-            priorityDisabledReason={priorityDisabledReason}
             onChange={(value) => {
               const chosenSortForScope =
                 chosenSort.scope === sortScope ? chosenSort.value : undefined;
@@ -2297,6 +2283,7 @@ export function FactoryTicketBoard({
       return (
         <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FactoryTicketGroups
+            sort={sort}
             key={group}
             actions={actions}
             viewerId={viewerId}
@@ -2319,6 +2306,7 @@ export function FactoryTicketBoard({
       return (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FactoryTicketSearchResults
+            sort={sort}
             actions={actions}
             viewerId={viewerId}
             count={
@@ -2542,7 +2530,7 @@ class PriorityOrderMismatch extends Error {}
 
 const TicketLane = memo(function TicketLane({
   onKindRefused,
-  sort,
+  sort: chosenSort,
   priorityAttemptKey,
   onPriorityOrderMismatch,
   actions,
@@ -2594,6 +2582,10 @@ const TicketLane = memo(function TicketLane({
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
+  const sort =
+    actions.needs || actions.owner !== undefined || actions.kind !== undefined
+      ? undefined
+      : chosenSort;
   const queryClient = useQueryClient();
   const readKey = useMemo(
     () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id, ...(sort ? [sort] : [])],
@@ -2814,7 +2806,10 @@ const TicketLane = memo(function TicketLane({
   }, [sort, lane.error, onPriorityOrderMismatch]);
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
   const pages = lane.data?.pages;
-  const tickets = useMemo(() => pages?.flatMap((page) => page.tickets) ?? [], [pages]);
+  const tickets = useMemo(() => {
+    const loaded = pages?.flatMap((page) => page.tickets) ?? [];
+    return chosenSort === "priority" && sort === undefined ? sortTicketsByPriority(loaded) : loaded;
+  }, [pages, chosenSort, sort]);
   const unread = useMemo(() => pages?.flatMap((page) => page.unread) ?? [], [pages]);
   let content: ReactNode = (
     <TicketCards

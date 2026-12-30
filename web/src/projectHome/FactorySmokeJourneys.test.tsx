@@ -2133,7 +2133,7 @@ describe("Board priority sorting", () => {
     ]);
   });
 
-  it("pauses Priority for search and resumes once with fresh first pages", async () => {
+  it("keeps Priority selected during search and returns with fresh first pages", async () => {
     const server = serve();
     servePriorityReplicas(server);
     function SearchBoard() {
@@ -2152,12 +2152,11 @@ describe("Board priority sorting", () => {
     await waitForBoardReads(view.client);
     fireEvent.click(screen.getByRole("button", { name: "Toggle search" }));
     await waitForBoardReads(view.client);
-    fireEvent.keyDown(screen.getByRole("button", { name: "Sort tickets" }), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Sort: Priority" }), { key: "ArrowDown" });
     expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
-      "aria-disabled",
+      "aria-checked",
       "true",
     );
-    expect(screen.getByText("Clear search to sort by priority")).toBeVisible();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     const resume = server.ticketQueries.length;
     fireEvent.click(screen.getByRole("button", { name: "Toggle search" }));
@@ -2245,7 +2244,7 @@ describe("Board priority sorting", () => {
     ["Needs you", false],
     ["Needs input", true],
   ] as const)(
-    "suspends Priority for %s and resumes with fresh cursors when filters clear (empty: %s)",
+    "keeps Priority for %s and uses fresh server cursors when filters clear (empty: %s)",
     async (filter, empty) => {
       const server = serve();
       server.ticket.priority = 2;
@@ -2278,17 +2277,14 @@ describe("Board priority sorting", () => {
       if (empty) expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
       else
         expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeVisible();
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Sort tickets" }), {
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Sort: Priority" }), {
         button: 0,
         ctrlKey: false,
       });
       expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
-        "aria-disabled",
+        "aria-checked",
         "true",
       );
-      expect(
-        screen.getByText("Clear the Owner and Needs filters to sort by priority"),
-      ).toBeVisible();
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
       const filtered = server.ticketQueries.filter(
         (query) => query.has("owner") || query.has("needs"),
@@ -2316,49 +2312,51 @@ describe("Board priority sorting", () => {
     },
   );
 
-  it.each(["Owner", "Kind"] as const)("keeps grouped %s cells on default order", async (group) => {
-    const server = serve();
-    server.ticket.priority = 1;
-    const view = mount(<PriorityBoard filters />, "/projects/Payments");
-    await screen.findByRole("button", { name: "Sort tickets" });
-    await chooseTicketSort("Priority");
-    await waitFor(() => expect(view.client.isFetching()).toBe(0));
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: group }));
-    await screen.findByRole("link", { name: /Fix the login redirect/ });
-    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort tickets" }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    expect(screen.getByText("Clear grouping to sort by priority")).toBeVisible();
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    const grouped = server.ticketQueries.filter((query) => query.has(group.toLowerCase()));
-    expect(grouped.length).toBeGreaterThan(0);
-    expect(grouped.every((query) => !query.has("order"))).toBe(true);
-    const resume = server.ticketQueries.length;
-    fireEvent.pointerDown(screen.getByRole("button", { name: new RegExp(`Group: ${group}`) }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
-    await screen.findByRole("button", { name: "Sort: Priority" });
-    await waitForBoardReads(view.client);
-    expect(
-      server.ticketQueries
-        .slice(resume)
-        .map((query) => [query.get("stage_id"), query.get("order"), query.get("after")])
-        .sort(),
-    ).toEqual(STAGES.map((stage) => [stage.id, "priority", null]).sort());
-  });
+  it.each(["Owner", "Kind"] as const)(
+    "keeps Priority selected in grouped %s cells without server ordering",
+    async (group) => {
+      const server = serve();
+      server.ticket.priority = 1;
+      const view = mount(<PriorityBoard filters />, "/projects/Payments");
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await chooseTicketSort("Priority");
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: group }));
+      await screen.findByRole("link", { name: /Fix the login redirect/ });
+      fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort: Priority" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      const grouped = server.ticketQueries.filter((query) => query.has(group.toLowerCase()));
+      expect(grouped.length).toBeGreaterThan(0);
+      expect(grouped.every((query) => !query.has("order"))).toBe(true);
+      const resume = server.ticketQueries.length;
+      fireEvent.pointerDown(screen.getByRole("button", { name: new RegExp(`Group: ${group}`) }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
+      await screen.findByRole("button", { name: "Sort: Priority" });
+      await waitForBoardReads(view.client);
+      expect(
+        server.ticketQueries
+          .slice(resume)
+          .map((query) => [query.get("stage_id"), query.get("order"), query.get("after")])
+          .sort(),
+      ).toEqual(STAGES.map((stage) => [stage.id, "priority", null]).sort());
+    },
+  );
 
-  it("keeps Default after clearing grouping when chosen while Priority is paused", async () => {
+  it("keeps Default after clearing grouping when chosen in a priority group", async () => {
     const server = serve();
     servePriorityReplicas(server);
     const view = mount(<PriorityBoard filters />, "/projects/Payments");
@@ -2371,11 +2369,11 @@ describe("Board priority sorting", () => {
       ctrlKey: false,
     });
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Owner" }));
-    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort tickets" }), {
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort: Priority" }), {
       button: 0,
       ctrlKey: false,
     });
-    expect(await screen.findByRole("menuitemradio", { name: "Default" })).toHaveAttribute(
+    expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
       "aria-checked",
       "true",
     );

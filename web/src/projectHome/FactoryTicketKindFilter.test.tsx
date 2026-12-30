@@ -1,4 +1,4 @@
-// Kind journeys guard counts, markers, saved choices and exclusions from priority sorting.
+// Kind journeys guard counts, markers, saved choices and combined priority sorting.
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -1048,7 +1048,7 @@ it.each([
   { name: "No kind", kind: "", count: 1, needs: false },
   { name: "Defect", kind: "bug", count: 1, needs: true },
 ])(
-  "suspends Priority for $name with Needs=$needs and restores it after clearing",
+  "keeps Priority for $name with Needs=$needs and server ordering after clearing",
   async ({ name, kind, count, needs }) => {
     const requests = serve(() => tickets.map((ticket) => ({ ...ticket, priority: 1 })));
     const { client } = mount();
@@ -1059,14 +1059,7 @@ it.each([
     const start = requests.length;
     await toggle("Kind", name);
     await expectStages(count);
-    expect(await openSort()).toHaveAttribute("aria-disabled", "true");
-    expect(
-      screen.getByText(
-        needs
-          ? "Clear the Kind and Needs filters to sort by priority"
-          : "Clear the Kind filter to sort by priority",
-      ),
-    ).toBeVisible();
+    expect(await openSort()).toHaveAttribute("aria-checked", "true");
     await closeMenu();
     await waitFor(() => expect(client.isFetching()).toBe(0));
     const filtered = requests.slice(start);
@@ -1094,6 +1087,152 @@ it.each([
         last.searchParams.has("after"),
       ]).toEqual(["priority", false, false]);
     }
+    client.clear();
+  },
+);
+
+it.each([
+  { name: "Kind", params: "?kind=bug", count: 2 },
+  { name: "Needs", params: "?needs=input", count: 2 },
+  { name: "Owner", params: "?owner=viewer%40example.com", count: 2 },
+  { name: "Kind and Needs", params: "?kind=bug&needs=input", count: 1 },
+  { name: "Owner group", params: "", group: "Owner", count: 2 },
+  { name: "Kind group", params: "", group: "Kind", count: 2 },
+  { name: "Owner group with Needs", params: "?needs=input", group: "Owner", count: 2 },
+  {
+    name: "Kind group with Kind and Needs",
+    params: "?kind=bug&needs=input",
+    group: "Kind",
+    count: 1,
+  },
+])(
+  "sorts loaded cards by Priority in $name with Default requests",
+  async ({ params, group, count }) => {
+    const rows = tickets.flatMap((ticket) => [
+      { ...ticket, priority: 4 },
+      { ...ticket, id: `a${ticket.id.slice(1)}`, title: `${ticket.title} urgent`, priority: 1 },
+    ]);
+    const requests = serve(
+      () => rows,
+      (url) =>
+        url.pathname.endsWith("/tickets/lanes") && url.searchParams.get("group") === "owner"
+          ? Response.json({
+              group: "owner",
+              lanes: [{ value: VIEWER }, { value: "other@example.com" }],
+              next_cursor: null,
+            })
+          : undefined,
+    );
+    const { client } = mount(`/board${params}`);
+    if (group) await chooseGroup(group);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const scopes = () =>
+      group
+        ? screen
+            .getAllByTestId("factory-group-lane")
+            .map((lane) => within(lane).getByRole("group", { name: "Open" }))
+        : [screen.getByRole("region", { name: "Open" })];
+    const titles = () =>
+      scopes().map((scope) =>
+        within(scope)
+          .queryAllByTestId("factory-ticket-card")
+          .map((card) => card.getAttribute("aria-label")),
+      );
+    expect(Math.max(...titles().map((cell) => cell.length))).toBe(count * 2);
+    if (group === "Owner") expect(scopes()).toHaveLength(2);
+    const defaultOrder = titles();
+    const beforeRefresh = requests.length;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT) }));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const paths = (from: number) =>
+      requests
+        .slice(from)
+        .map((url) => `${url.pathname}${url.search}`)
+        .sort();
+    const defaultRequests = paths(beforeRefresh);
+    expect(defaultRequests.length).toBeGreaterThan(0);
+    const beforeSort = requests.length;
+    fireEvent.click(await openSort());
+    await waitFor(() =>
+      expect(titles()).toEqual(
+        defaultOrder.map((cell) => [
+          ...cell.filter((title) => title!.endsWith(" urgent")),
+          ...cell.filter((title) => !title!.endsWith(" urgent")),
+        ]),
+      ),
+    );
+    expect(screen.getByRole("button", { name: "Sort: Priority" })).toBeVisible();
+    expect(requests).toHaveLength(beforeSort);
+    const beforePriorityRefresh = requests.length;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT) }));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(paths(beforePriorityRefresh)).toEqual(defaultRequests);
+    expect(requests.slice(beforeRefresh).every((url) => !url.searchParams.has("order"))).toBe(true);
+    const beforeDefault = requests.length;
+    await openSort();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Default" }));
+    await waitFor(() => expect(titles()).toEqual(defaultOrder));
+    expect(requests).toHaveLength(beforeDefault);
+    client.clear();
+  },
+);
+
+it.each(["work", "T-12", "#12"])(
+  "sorts loaded search results for %s, pins the number match and keeps Default requests",
+  async (query) => {
+    const rows = tickets.slice(0, 3).map((ticket, index) => ({
+      ...ticket,
+      priority: [0, 4, 1][index],
+      number: index === 0 ? 12 : 20 + index,
+      match: { field: index === 0 && query !== "work" ? "number" : "title", snippet: "" },
+    }));
+    const requests = serve(undefined, (url) =>
+      url.pathname.endsWith("/tickets/search")
+        ? Response.json({
+            data: rows,
+            next_cursor: url.searchParams.has("after") ? null : "search/page2",
+          })
+        : undefined,
+    );
+    const { client } = mount();
+    fireEvent.change(screen.getByRole("textbox", { name: "Test search" }), {
+      target: { value: query },
+    });
+    const ids = () =>
+      screen
+        .getAllByTestId("factory-ticket-search-result")
+        .map((card) => card.getAttribute("data-ticket-id"));
+    await waitFor(() => expect(ids()).toEqual(rows.map((row) => row.id)));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const beforeRefresh = requests.length;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT) }));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    const paths = (from: number) =>
+      requests
+        .slice(from)
+        .map((url) => `${url.pathname}${url.search}`)
+        .sort();
+    const defaultRequests = paths(beforeRefresh);
+    const beforeSort = requests.length;
+    fireEvent.click(await openSort());
+    await waitFor(() =>
+      expect(ids()).toEqual(
+        (query === "work" ? [rows[2], rows[1], rows[0]] : [rows[0], rows[2], rows[1]]).map(
+          (row) => row.id,
+        ),
+      ),
+    );
+    expect(requests).toHaveLength(beforeSort);
+    expect(screen.getByRole("button", { name: "Search more tickets" })).toBeVisible();
+    const beforePriorityRefresh = requests.length;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.board(PROJECT) }));
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(paths(beforePriorityRefresh)).toEqual(defaultRequests);
+    expect(
+      requests
+        .slice(beforeRefresh)
+        .every((url) => !url.searchParams.has("order") && !url.searchParams.has("after")),
+    ).toBe(true);
     client.clear();
   },
 );

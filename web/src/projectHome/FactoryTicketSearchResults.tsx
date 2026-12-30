@@ -7,6 +7,7 @@ import {
   factoryKeys,
   searchTickets,
   formatTicketCount,
+  type TicketSort,
   type TicketCount,
   type TicketActions,
   type FactoryStage,
@@ -15,6 +16,7 @@ import {
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { sortTicketsByPriority } from "./FactoryTicketPriority";
 import { StageBadge } from "./FactoryStageAppearance";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
 import { factorySearchRanges } from "./factorySearchMatch";
@@ -80,6 +82,7 @@ const SearchResult = memo(function SearchResult({
 
 /** Search results replace the board lanes while a settled query is active. */
 export function FactoryTicketSearchResults({
+  sort,
   projectId,
   actions,
   viewerId,
@@ -90,6 +93,7 @@ export function FactoryTicketSearchResults({
   selectedTicketId,
   overlayClearance,
 }: {
+  sort?: TicketSort;
   projectId: string;
   actions: TicketActions;
   viewerId: string | null;
@@ -111,10 +115,16 @@ export function FactoryTicketSearchResults({
   const pages = search.data?.pages;
   const results = useMemo(() => {
     const seen = new Set<string>();
-    return (pages?.flatMap((page) => page.data) ?? []).filter(
+    const loaded = (pages?.flatMap((page) => page.data) ?? []).filter(
       (ticket) => stageById.has(ticket.stage_id) && !seen.has(ticket.id) && seen.add(ticket.id),
     );
-  }, [pages, stageById]);
+    if (sort !== "priority") return loaded;
+    // Number searches pin the named ticket ahead of tickets that merely mention it.
+    return [
+      ...loaded.filter((ticket) => ticket.match.field === "number"),
+      ...sortTicketsByPriority(loaded.filter((ticket) => ticket.match.field !== "number")),
+    ];
+  }, [pages, stageById, sort]);
   const initialFailure = search.isError && search.data === undefined;
   const status =
     !search.isPending && !initialFailure && serverTotals
