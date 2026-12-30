@@ -69,22 +69,42 @@ def _message(
     )
 
 
-@pytest.mark.parametrize("stamped", [False, True], ids=["legacy", "stamped"])
-def test_model_and_dict_sender_classification_agree(stamped: bool) -> None:
+@pytest.mark.parametrize(
+    "marker,expected",
+    [
+        ("legacy", "agent"),
+        ("stamped", "person"),
+        ("origin", "automatic"),
+        ("automatic", "automatic"),
+        ("scheduled_run", "automatic"),
+        ("factory_delivery", "automatic"),
+        ("is_meta", "automatic"),
+        ("assistant", "automatic"),
+    ],
+)
+def test_model_and_dict_sender_classification_agree(marker: str, expected: str) -> None:
     data = MessageData(
         role="user",
         content=[{"type": "input_text", "text": "Classify only the provenance"}],
-        origin="session_message",
         user_authored=True,
-        startup_options=StartupInputOptions(sender_class="person", user_authored=True)
-        if stamped
-        else None,
     )
-    assert (
-        input_class_from_model(data)
-        == input_class(data.model_dump())
-        == ("person" if stamped else "agent")
-    )
+    if marker in {"legacy", "stamped"}:
+        data.origin = "session_message"
+        if marker == "stamped":
+            data.startup_options = StartupInputOptions(sender_class="person", user_authored=True)
+    elif marker == "origin":
+        data.origin = "loop"
+    elif marker == "automatic":
+        data.startup_options = _message("notice").data.startup_options
+    elif marker == "scheduled_run":
+        data.startup_options = _message("scheduler").data.startup_options
+    elif marker == "factory_delivery":
+        data.startup_options = StartupInputOptions(factory_delivery=True)
+    elif marker == "is_meta":
+        data.is_meta = True
+    elif marker == "assistant":
+        data.role = "assistant"
+    assert input_class_from_model(data) == input_class(data.model_dump()) == expected
 
 
 @pytest.mark.parametrize("queue", ["saved", "native"])
@@ -220,7 +240,7 @@ def test_saved_admission_keeps_main_statement_count(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True], ids=["flag-off", "flag-on"])
-async def test_enqueue_reads_saved_delivery_gate_once(
+async def test_enqueue_and_retry_read_saved_delivery_gate_once(
     conversation_store: SqlAlchemyConversationStore, enabled: bool
 ) -> None:
     store = conversation_store
@@ -235,7 +255,7 @@ async def test_enqueue_reads_saved_delivery_gate_once(
     conv = store.create_conversation(labels={STARTUP_LABEL: "pending"})
     inputs = ManagedStartupInputs(store, HostRegistry())
     try:
-        await inputs.enqueue(
+        saved = await inputs.enqueue(
             conv.id,
             SessionEventInput(type="message", data=_message("person").data.model_dump()),
             user_id="person@example.com",
@@ -244,6 +264,14 @@ async def test_enqueue_reads_saved_delivery_gate_once(
             user_authored=True,
         )
         assert gate_reads == 1
+        assert store.transition_pending_input(
+            conv.id, saved.id, expected="in_progress", status="failed"
+        )
+        gate_reads = 0
+        result = await inputs.retry(conv.id)
+        assert result.changed and result.waiting
+        assert gate_reads == 1
+        assert store.get_item(conv.id, saved.id).status == "in_progress"
     finally:
         pending_inputs.reset_for_tests()
         await inputs.shutdown()

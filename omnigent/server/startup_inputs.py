@@ -2246,7 +2246,9 @@ class ManagedStartupInputs:
         delivery_enabled = self.conversations.saved_message_delivery_enabled
         if delivery_enabled is not None and delivery_enabled():
             changed = bool(
-                await asyncio.to_thread(self.conversations.retry_pending_inputs, session_id)
+                await asyncio.to_thread(
+                    self.conversations.retry_pending_inputs, session_id, saved_delivery=True
+                )
             )
             return PendingInputRetryResult(
                 changed=changed, waiting=changed or await self.has_undelivered(session_id)

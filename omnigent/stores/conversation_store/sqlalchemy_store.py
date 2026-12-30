@@ -124,7 +124,12 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.runtime.queue_limits import WaitingInput, WaitingInputs, input_class
+from omnigent.runtime.queue_limits import (
+    WaitingInput,
+    WaitingInputs,
+    input_class,
+    input_class_from_model,
+)
 from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
@@ -5867,7 +5872,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         neighbors[item_id][direction].append(neighbor_id)
         return items, neighbors
 
-    def retry_pending_inputs(self, conversation_id: str) -> int:
+    def retry_pending_inputs(
+        self, conversation_id: str, *, saved_delivery: bool | None = None
+    ) -> int:
         def write(session: Session) -> int:
             self._lock_conversation(session, conversation_id)
             label = session.get(
@@ -5876,7 +5883,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             startup_state = label.value if label is not None else None
             delivery_enabled = self.saved_message_delivery_enabled
             queued = None
-            if delivery_enabled is not None and delivery_enabled():
+            if (
+                saved_delivery
+                if saved_delivery is not None
+                else delivery_enabled is not None and delivery_enabled()
+            ):
                 queued = _count_waiting_inputs(
                     session,
                     conversation_id,
@@ -6974,7 +6985,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         ):
                             continue
                         checked.add(item_id)
-                        sender_class = input_class(item.data.model_dump())
+                        sender_class = input_class_from_model(item.data)
                         queued.check_room(sender_class, item.created_by, busy=pending_input_busy)
                         queued.add(sender_class, item.created_by)
                 if (stored or 0) + len(new_pending) > stored_limit:

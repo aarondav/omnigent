@@ -1036,8 +1036,13 @@ class ConversationStore(ABC):
         """Read waiting inputs and recent failures with bounded transcript neighbors."""
         raise NotImplementedError
 
-    def retry_pending_inputs(self, conversation_id: str) -> int:
-        """Re-admit the oldest failed inputs atomically, up to the waiting capacity."""
+    def retry_pending_inputs(
+        self, conversation_id: str, *, saved_delivery: bool | None = None
+    ) -> int:
+        """Re-admit the oldest failed inputs atomically, up to the waiting capacity.
+
+        :param saved_delivery: Gate value for this retry; None reads the live gate.
+        """
         raise NotImplementedError
 
     def transition_pending_input(

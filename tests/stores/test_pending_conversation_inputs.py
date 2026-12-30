@@ -1197,29 +1197,60 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
 
 @pytest.mark.parametrize(
     "sender_class,waiting_count,failed_count,promoted",
-    [("person", 20, 1, 0), ("agent", 50, 1, 0), ("person", 19, 2, 1)],
-    ids=["person-full", "agent-full", "person-last-slot"],
+    [
+        ("person", 20, 1, 0),
+        ("agent", 50, 1, 0),
+        ("person", 19, 2, 1),
+        ("automatic", 20, 1, 1),
+        ("all_people", 100, 1, 0),
+        ("legacy", 20, 1, 0),
+    ],
+    ids=[
+        "person-full",
+        "agent-full",
+        "person-last-slot",
+        "automatic-exempt",
+        "all-people-full",
+        "legacy-person-full",
+    ],
 )
 def test_retry_respects_sender_caps(db_uri, sender_class, waiting_count, failed_count, promoted):
     store = SqlAlchemyConversationStore(db_uri)
     store.saved_message_delivery_enabled = lambda: True
     conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
     item = _input(created_by="person@example.com")
+    waiting_class = "agent" if sender_class == "agent" else "person"
     item.data.startup_options = StartupInputOptions(
-        sender_class=sender_class, user_authored=sender_class == "person"
+        sender_class=waiting_class, user_authored=waiting_class == "person"
     )
+    failed_item = item.model_copy(deep=True)
+    if sender_class == "automatic":
+        failed_item.data.startup_options.sender_class = "automatic"
+    elif sender_class == "legacy":
+        failed_item.data.startup_options = None
+        failed_item.data.user_authored = True
     failed = seed_saved_inputs(
         store,
         conversation.id,
         [
-            item.model_copy(update={"status": "failed", "stable_id": uuid4().hex})
+            failed_item.model_copy(update={"status": "failed", "stable_id": uuid4().hex})
             for _ in range(failed_count)
         ],
     )
     seed_saved_inputs(
         store,
         conversation.id,
-        [item.model_copy(update={"stable_id": uuid4().hex}) for _ in range(waiting_count)],
+        [
+            item.model_copy(
+                update={
+                    "stable_id": uuid4().hex,
+                    "created_by": f"person-{index % 10}@example.com"
+                    if sender_class == "all_people"
+                    else item.created_by,
+                }
+            )
+            for index in range(waiting_count)
+        ],
     )
 
     assert store.retry_pending_inputs(conversation.id) == promoted
