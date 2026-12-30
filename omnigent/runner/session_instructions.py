@@ -28,9 +28,9 @@ from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
-from omnigent.runtime.working_state_block import strip_working_state_block
 
 _latest: dict[str, str] = {}
+_latest_update: dict[str, str] = {}
 _latest_sdk: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
 _given: dict[str, str | None] = {}
@@ -40,15 +40,19 @@ _pending: dict[str, object] = {}
 _retired: set[str] = set()
 
 
-def remember_session_instructions(session_id: str, text: str | None) -> None:
+def remember_session_instructions(
+    session_id: str, text: str | None, update_text: str | None = None
+) -> None:
     """Save *text* from the session's latest init envelope.
 
     ``""`` clears the saved text. ``None`` means the envelope had no such field,
-    and leaves the saved text as it is.
+    and leaves the saved text as it is. Missing update text uses the full text for
+    compatibility with older servers.
     """
     if text is None:
         return
     _latest[session_id] = text
+    _latest_update[session_id] = text if update_text is None else update_text
 
 
 def remember_sdk_session_instructions(
@@ -84,6 +88,7 @@ def remember_session_skills(session_id: str, names: list[str] | None) -> None:
 def forget_session_instructions(session_id: str) -> None:
     """Remove the saved text and skills of a deleted session."""
     _latest.pop(session_id, None)
+    _latest_update.pop(session_id, None)
     _latest_sdk.pop(session_id, None)
     _latest_skills.pop(session_id, None)
     _given.pop(session_id, None)
@@ -96,9 +101,9 @@ def latest_session_instructions(session_id: str) -> str | None:
     return _latest.get(session_id) or None
 
 
-def mid_session_instructions(session_id: str) -> str | None:
-    """Return current guidance without the checkpoint reserved for the next launch."""
-    return strip_working_state_block(_latest.get(session_id) or "") or None
+def latest_session_update_instructions(session_id: str) -> str | None:
+    """Return the saved text used for mid-session comparison and delivery."""
+    return _latest_update.get(session_id) or None
 
 
 def claude_sdk_session_instructions(harness: str | None, session_id: str) -> tuple[str, ...]:
@@ -124,7 +129,7 @@ def restore_publication_authority(session_id: str) -> None:
 
 def remember_given_instructions(session_id: str, text: str | None) -> None:
     """Record launch or completed delivery text, kept until the session is deleted."""
-    _given[session_id] = text
+    _given[session_id] = text or None
     _pending.pop(session_id, None)
 
 
@@ -134,6 +139,7 @@ def transfer_session_instructions(source_session_id: str, target_session_id: str
     _retired.discard(target_session_id)
     if target_session_id not in _latest and source_session_id in _latest:
         _latest[target_session_id] = _latest[source_session_id]
+        _latest_update[target_session_id] = _latest_update[source_session_id]
     if source_session_id in _given:
         pending_known = source_session_id in _pending
         pending = _pending.get(source_session_id)
@@ -149,11 +155,9 @@ def session_instructions_update(session_id: str) -> str | None:
     """Return changed text only for a process this runner knows has the hidden hook."""
     if session_id not in _given:
         return None
-    current = mid_session_instructions(session_id)
-    given = strip_working_state_block(_given[session_id] or "") or None
+    current = latest_session_update_instructions(session_id)
+    given = _given[session_id]
     pending = _pending.get(session_id, current)
-    if isinstance(pending, str):
-        pending = strip_working_state_block(pending) or None
     # A cancelled turn may have consumed an edit that has since been reverted.
     if current == given and current == pending:
         return None
@@ -166,7 +170,7 @@ def remember_pending_instructions(session_id: str, text: str | None) -> None:
     Does nothing once a relaunch or another attempt has replaced the unresolved mark.
     """
     if _pending.get(session_id) is _UNRESOLVED:
-        _pending[session_id] = text
+        _pending[session_id] = text or None
 
 
 def mark_delivery_unresolved(session_id: str) -> None:

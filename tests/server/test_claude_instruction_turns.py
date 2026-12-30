@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from omnigent.factory.instructions import fenced_data
 from omnigent.harnesses.claude_native import bridge, hook
 from omnigent.inner.datamodel import TerminalEnvSpec
 from omnigent.runner import create_runner_app
@@ -33,12 +32,6 @@ from omnigent.runtime.project_instructions_notice import (
     SAVED_OUTPUT_PREVIEW_NOTICE,
     compose_project_instructions_update,
     deliver_claude_instructions_update,
-)
-from omnigent.runtime.working_state_block import (
-    WORKING_STATE_HEADING,
-    WORKING_STATE_LABEL,
-    WORKING_STATE_SENTENCE,
-    WORKING_STATE_SOURCE,
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -115,7 +108,7 @@ def test_removal_delivery_stays_retryable_until_completed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str | None
 ) -> None:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     session_id = "conv_removal"
     bridge_dir = bridge.prepare_bridge_dir(session_id, workspace=tmp_path)
@@ -172,28 +165,16 @@ async def test_hidden_update_lifecycle(
 ) -> None:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     monkeypatch.setattr(instructions, "_retired", set())
     old_text = "Old mandate. 日本語"
     new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
     expected_text = new_text
+    old_update_text = old_text
     if mode == "checkpoint-edit":
-        prefix = (
-            f"{WORKING_STATE_HEADING}\n"
-            + WORKING_STATE_SENTENCE.format(path="/identities/reviewer/working-state")
-            + "\n\n"
-        )
-        old_text += (
-            "\n\n"
-            + prefix
-            + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "Earlier checkpoint.")
-        )
-        new_text += (
-            "\n\n"
-            + prefix
-            + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "Latest checkpoint.")
-        )
+        old_text += "\n\nEarlier checkpoint."
+        new_text += "\n\nLatest checkpoint."
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation(agent_id="a" * 32).id
     bridge_id = session_id
@@ -222,7 +203,15 @@ async def test_hidden_update_lifecycle(
 
             async def refresh(text: str) -> None:
                 response = await client.post(
-                    f"/v1/sessions/{session_id}/instructions", json={"session_instructions": text}
+                    f"/v1/sessions/{session_id}/instructions",
+                    json={
+                        "session_instructions": text,
+                        **(
+                            {"session_update_instructions": expected_text}
+                            if mode == "checkpoint-edit"
+                            else {}
+                        ),
+                    },
                 )
                 assert response.status_code == 200
 
@@ -250,8 +239,8 @@ async def test_hidden_update_lifecycle(
                 assert result.status_code == 200 and f"response.{outcome}" in result.text
                 assert terminal.posted_bodies[-1]["content"] == person_content
 
-            instructions.remember_session_instructions(session_id, old_text)
-            instructions.remember_given_instructions(session_id, old_text)
+            instructions.remember_session_instructions(session_id, old_text, old_update_text)
+            instructions.remember_given_instructions(session_id, old_update_text)
             if mode.startswith("registry-relaunch"):
                 instructions.transfer_session_instructions(session_id, "conv_replacement")
                 instance = make_test_terminal_instance("claude", "main", tmp_path)

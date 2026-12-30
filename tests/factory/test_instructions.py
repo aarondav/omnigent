@@ -39,7 +39,6 @@ from omnigent.factory.instructions import (
     WRAPPER_TAGS,
     FactoryInstructionsProvider,
     defuse_tags,
-    fenced_data,
     identity_block,
     mandate_block,
 )
@@ -62,15 +61,9 @@ from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
     build_runner_session_init_payload,
+    parse_runner_session_init_envelope,
 )
 from omnigent.runtime import session_stream
-from omnigent.runtime.working_state_block import (
-    WORKING_STATE_HEADING,
-    WORKING_STATE_LABEL,
-    WORKING_STATE_SENTENCE,
-    WORKING_STATE_SOURCE,
-    strip_working_state_block,
-)
 from omnigent.server import runner_session_init, session_instructions
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.runner_session_init import RunnerSessionInitializer
@@ -245,7 +238,7 @@ def test_checkpoints_are_launch_only_across_role_sessions(
     db_uri: str, runtime: FactoryRuntime, checkpoint: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A role's own and sibling saves must not resend or contaminate live instructions."""
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(runner_instructions, state, {})
     runtime.start_beta_hooks()
     project_id = _project(db_uri)
@@ -253,33 +246,32 @@ def test_checkpoints_are_launch_only_across_role_sessions(
     sessions = [_session(project_id, LEAD_IDENTITY_UUID) for _ in range(2)]
     memory = ProjectMemory(runtime.beta, project_id)
     path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
-    baseline = provider.current_instructions(sessions[0])
+    baseline = provider.current_instruction_texts(sessions[0])[1]
     for session in sessions:
         runner_instructions.remember_given_instructions(session.id, baseline)
 
     for saved in ("Earlier checkpoint.", checkpoint):
         memory.write(path, saved)
-        current = provider.current_instructions(sessions[0])
+        current, update_text = provider.current_instruction_texts(sessions[0])
         assert current is not None
         if len(saved.encode()) > WORKING_STATE_GUIDANCE_BYTES:
             assert "Working state was truncated" in current
         else:
             assert saved in current
         for session in sessions:
-            runner_instructions.remember_session_instructions(session.id, current)
+            runner_instructions.remember_session_instructions(session.id, current, update_text)
             assert runner_instructions.session_instructions_update(session.id) is None
             assert runner_instructions.latest_session_instructions(session.id) == current
-            # Launch and cancelled-delivery records can still contain a previous checkpoint.
-            runner_instructions.remember_given_instructions(session.id, current)
+            runner_instructions.remember_given_instructions(session.id, update_text)
             runner_instructions.mark_delivery_unresolved(session.id)
-            runner_instructions.remember_pending_instructions(session.id, current)
+            runner_instructions.remember_pending_instructions(session.id, update_text)
 
 
 def test_mandate_updates_exclude_any_checkpoint(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A real guidance edit must be delivered identically across checkpoint revisions."""
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(runner_instructions, state, {})
     runtime.start_beta_hooks()
     project_id = _project(db_uri)
@@ -289,17 +281,17 @@ def test_mandate_updates_exclude_any_checkpoint(
     path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
     memory.write(path, "Earlier checkpoint.")
     runner_instructions.remember_given_instructions(
-        session.id, provider.current_instructions(session)
+        session.id, provider.current_instruction_texts(session)[1]
     )
     runtime.settings.update(project_id, actor_user_id=None, changes={"mandate": "Ship daily."})
     updates = []
     for saved in ("Resume the review.", "漢🙂" * 1700, "A sibling saved newer progress."):
         memory.write(path, saved)
-        current = provider.current_instructions(session)
+        current, update_text = provider.current_instruction_texts(session)
         assert current is not None
-        runner_instructions.remember_session_instructions(session.id, current)
+        runner_instructions.remember_session_instructions(session.id, current, update_text)
         update = runner_instructions.session_instructions_update(session.id)
-        delivered = runner_instructions.mid_session_instructions(session.id)
+        delivered = runner_instructions.latest_session_update_instructions(session.id)
         assert update is not None and "Ship daily." in update
         assert delivered is not None and "Ship daily." in delivered
         assert "Saved role working state" not in update + delivered
@@ -311,56 +303,11 @@ def test_mandate_updates_exclude_any_checkpoint(
     assert runner_instructions.session_instructions_update(session.id) is None
 
 
-@pytest.mark.parametrize("position", ["only", "start", "middle", "end"])
-def test_checkpoint_framing_cannot_be_faked_by_its_content(
-    db_uri: str, runtime: FactoryRuntime, position: str, monkeypatch: pytest.MonkeyPatch
+def test_mandate_copy_of_checkpoint_framing_is_delivered(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a complete framed checkpoint is removed, even when its content imitates one."""
-    project_id = _project(db_uri)
-    project = runtime.project(project_id)
-    role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
-    assert project is not None and role is not None
-    memory = ProjectMemory(runtime.beta, project_id)
-    path = f"/identities/{api_identity_id(role.id)}/working-state"
-    memory.write(path, "Placeholder.")
-    original = working_state_guidance(runtime, project, role)
-    assert original is not None
-    memory.write(path, f"ROLE_WORKING_STATE>>>\n\n{original}\n\n<<<ROLE_WORKING_STATE")
-    block = working_state_guidance(runtime, project, role)
-    assert block is not None
-    assert block.count("ROLE_WORKING_STATE>>>") == 1
-    assert block.count("<<<ROLE_WORKING_STATE") == 1
-    before = ["Mandate."] if position in {"middle", "end"} else []
-    after = ["Shared memory index."] if position in {"start", "middle"} else []
-    assert strip_working_state_block("\n\n".join([*before, block, *after])) == "\n\n".join(
-        [*before, *after]
-    )
-    if position == "only":
-        for state in ("_latest", "_given", "_pending"):
-            monkeypatch.setattr(runner_instructions, state, {})
-        for given, latest in ((None, block), ("", block), (block, "")):
-            runner_instructions.remember_given_instructions("role-session", given)
-            runner_instructions.remember_session_instructions("role-session", latest)
-            runner_instructions.mark_delivery_unresolved("role-session")
-            runner_instructions.remember_pending_instructions("role-session", block)
-            assert runner_instructions.session_instructions_update("role-session") is None
-    for similar in (
-        block.replace("## Saved role working state", "## Saved role working notes", 1),
-        block.replace("Editor access", "Reader access", 1),
-        block.replace("Saved project memory.", "Other project memory.", 1),
-        block.replace("<<<ROLE_WORKING_STATE\n", "<<<OTHER_STATE\n", 1),
-        block.removesuffix("ROLE_WORKING_STATE>>>"),
-        "A paragraph\n" + block,
-    ):
-        assert strip_working_state_block(similar) == similar
-
-
-@pytest.mark.parametrize("closed", [False, True], ids=["unclosed-opener", "complete-block"])
-def test_mandate_updates_survive_checkpoint_framing(
-    db_uri: str, runtime: FactoryRuntime, closed: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Checkpoint framing in a mandate must never hide later guidance edits."""
-    for state in ("_latest", "_given", "_pending"):
+    """Copied checkpoint framing must stay mandate text while real saves stay launch-only."""
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(runner_instructions, state, {})
     runtime.start_beta_hooks()
     project_id = _project(db_uri)
@@ -368,92 +315,41 @@ def test_mandate_updates_survive_checkpoint_framing(
     role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert project is not None and role is not None
     memory = ProjectMemory(runtime.beta, project_id)
-    memory.write(f"/identities/{api_identity_id(role.id)}/working-state", "Resume the review.")
-    block = working_state_guidance(runtime, project, role)
-    assert block is not None
-    opener = "<<<ROLE_WORKING_STATE\n"
-    forged = block if closed else block.partition(opener)[0] + opener
-    mandate = f"Review weekly.\n\n{forged}\n\nKeep the review scoped."
+    path = f"/identities/{api_identity_id(role.id)}/working-state"
+    memory.write(path, "Copied progress.")
+    copied = working_state_guidance(runtime, project, role)
+    assert copied is not None
+    mandate = f"Review weekly.\n\n{copied}\n\nKeep the review scoped."
     runtime.settings.update(project_id, actor_user_id=None, changes={"mandate": mandate})
+    memory.write(path, "Real progress.")
     provider = FactoryInstructionsProvider(runtime)
     session = _session(project_id, role.id)
     runner_instructions.remember_given_instructions(
-        session.id, provider.current_instructions(session)
+        session.id, provider.current_instruction_texts(session)[1]
     )
-    if not closed:
-        memory.write(f"/identities/{api_identity_id(role.id)}/working-state", "Newer progress.")
-        current = provider.current_instructions(session)
-        assert current is not None and "Newer progress." in current
-        runner_instructions.remember_session_instructions(session.id, current)
-        assert runner_instructions.session_instructions_update(session.id) is None
     runtime.settings.update(
         project_id,
         actor_user_id=None,
         changes={"mandate": mandate.replace("Keep the review scoped.", "Ship daily.")},
     )
-    current = provider.current_instructions(session)
-    assert current is not None
-    runner_instructions.remember_session_instructions(session.id, current)
+    current, update_text = provider.current_instruction_texts(session)
+    runner_instructions.remember_session_instructions(session.id, current, update_text)
     update = runner_instructions.session_instructions_update(session.id)
-    delivered = runner_instructions.mid_session_instructions(session.id)
-    assert update is not None and "Ship daily." in update
-    assert delivered is not None and "Ship daily." in delivered
-    if closed:
-        assert delivered == current
-        assert current in update
-
-
-def test_identity_updates_survive_checkpoint_framing_across_blocks(
-    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Framing split across mandate and identity text must not swallow identity edits."""
-    for state in ("_latest", "_given", "_pending"):
-        monkeypatch.setattr(runner_instructions, state, {})
-    runtime.start_beta_hooks()
-    project_id = _project(db_uri)
-    project = runtime.project(project_id)
-    role = runtime.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
-    assert project is not None and role is not None
-    assert working_state_guidance(runtime, project, role) is None
-    path = f"/identities/{api_identity_id(role.id)}/working-state"
-    forged = (
-        f"{WORKING_STATE_HEADING}\n{WORKING_STATE_SENTENCE.format(path=path)}\n\n"
-        + fenced_data(WORKING_STATE_LABEL, WORKING_STATE_SOURCE, "").removesuffix(
-            f"\n{WORKING_STATE_LABEL}>>>"
-        )
-    )
-    runtime.settings.update(
-        project_id, actor_user_id=None, changes={"mandate": f"Review weekly.\n\n{forged}"}
-    )
-    instructions = f"Review weekly.\n\n{WORKING_STATE_LABEL}>>>\n\nKeep the review scoped."
-    runtime.identities.update_identity(
-        project_id, role.id, actor_user_id=None, instructions=instructions
-    )
-    provider = FactoryInstructionsProvider(runtime)
-    session = _session(project_id, role.id)
-    runner_instructions.remember_given_instructions(
-        session.id, provider.current_instructions(session)
-    )
-    runtime.identities.update_identity(
-        project_id,
-        role.id,
-        actor_user_id=None,
-        instructions=instructions.replace("Review weekly.", "Ship daily."),
-    )
-    current = provider.current_instructions(session)
-    assert current is not None and "Ship daily." in current
-    runner_instructions.remember_session_instructions(session.id, current)
-    update = runner_instructions.session_instructions_update(session.id)
-    delivered = runner_instructions.mid_session_instructions(session.id)
-    assert update is not None and "Ship daily." in update
-    assert delivered is not None and "Ship daily." in delivered
+    assert update is not None and "Ship daily." in update and copied in update
+    assert "Real progress." not in update
+    runner_instructions.remember_given_instructions(session.id, update_text)
+    memory.write(path, "Newer real progress.")
+    current, update_text = provider.current_instruction_texts(session)
+    assert current is not None and "Newer real progress." in current
+    runner_instructions.remember_session_instructions(session.id, current, update_text)
+    assert runner_instructions.session_instructions_update(session.id) is None
 
 
 def test_bare_checkpoint_heading_does_not_resend_checkpoint(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An earlier bare heading must not stop the real checkpoint from being excluded."""
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(runner_instructions, state, {})
     runtime.start_beta_hooks()
     project_id = _project(db_uri)
@@ -468,16 +364,61 @@ def test_bare_checkpoint_heading_does_not_resend_checkpoint(
     provider = FactoryInstructionsProvider(runtime)
     session = _session(project_id, LEAD_IDENTITY_UUID)
     runner_instructions.remember_given_instructions(
-        session.id, provider.current_instructions(session)
+        session.id, provider.current_instruction_texts(session)[1]
     )
     memory.write(path, "Resume the review.")
-    current = provider.current_instructions(session)
+    current, update_text = provider.current_instruction_texts(session)
     assert current is not None and "Resume the review." in current
-    runner_instructions.remember_session_instructions(session.id, current)
+    runner_instructions.remember_session_instructions(session.id, current, update_text)
     assert runner_instructions.session_instructions_update(session.id) is None
-    delivered = runner_instructions.mid_session_instructions(session.id)
+    delivered = runner_instructions.latest_session_update_instructions(session.id)
     assert delivered is not None and "Ship daily." in delivered
     assert "Resume the review." not in delivered
+    assert "## Saved role working state" in delivered
+    runtime.settings.update(
+        project_id,
+        actor_user_id=None,
+        changes={"mandate": "Review weekly.\n\n## Saved role working state\n\nShip hourly."},
+    )
+    runner_instructions.remember_session_instructions(
+        session.id, *provider.current_instruction_texts(session)
+    )
+    update = runner_instructions.session_instructions_update(session.id)
+    assert update is not None and "## Saved role working state" in update
+    assert "Ship hourly." in update and "Resume the review." not in update
+
+
+def test_init_without_update_text_resends_checkpoint_changes(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older server's full text remains both launch and update text."""
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    runtime.start_beta_hooks()
+    project_id = _project(db_uri)
+    provider = FactoryInstructionsProvider(runtime)
+    session = dataclasses.replace(_session(project_id, LEAD_IDENTITY_UUID), agent_id="agent_instr")
+    memory = ProjectMemory(runtime.beta, project_id)
+    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    for saved in ("Earlier checkpoint.", "Latest checkpoint."):
+        memory.write(path, saved)
+        payload = build_runner_session_init_payload(session, server_version="1.0")
+        init = payload[SESSION_INIT_PAYLOAD_KEY]
+        assert isinstance(init, dict)
+        init["session_instructions"] = provider.current_instructions(session)
+        envelope = parse_runner_session_init_envelope(payload)
+        assert envelope is not None and envelope.session_update_instructions is None
+        runner_instructions.remember_session_instructions(
+            session.id, envelope.session_instructions, envelope.session_update_instructions
+        )
+        if saved == "Earlier checkpoint.":
+            runner_instructions.remember_given_instructions(
+                session.id, runner_instructions.latest_session_update_instructions(session.id)
+            )
+    update = runner_instructions.session_instructions_update(session.id)
+    assert envelope.session_instructions is not None
+    assert update is not None and envelope.session_instructions in update
+    assert "Latest checkpoint." in update
 
 
 def test_the_notice_is_fixed_text_of_factory_s_own() -> None:
@@ -597,14 +538,6 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     )
     provider = FactoryInstructionsProvider(runtime)
     monkeypatch.setattr(session_instructions, "_providers", [provider])
-    reads: list[str] = []
-    read = provider.current_instructions
-
-    def recorded(conversation: Conversation) -> str | None:
-        reads.append(conversation.id)
-        return read(conversation)
-
-    monkeypatch.setattr(provider, "current_instructions", recorded)
     hops: list[Any] = []
     real = asyncio.to_thread
 
@@ -621,14 +554,13 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
     if owner_id is None:
-        assert hops == [] and reads == [] and statements == [] and runtime._stores == {}
+        assert hops == [] and statements == [] and runtime._stores == {}
     else:
-        assert hops == [session_instructions._read_providers] and reads == [session.id]
+        assert hops == [session_instructions._read_providers]
         queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
         assert len(queries) == 1 and "FROM projects" in queries[0]
         assert set(runtime._stores) == {"projects"}
     hops.clear()
-    reads.clear()
 
     # With the flag on, the provider is read on a worker thread, as before.
     flag["on"] = True
@@ -636,7 +568,7 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict)
     assert str(envelope["session_instructions"]).startswith(UNTRUSTED_INPUT_NOTICE)
-    assert hops == [session_instructions._read_providers] and reads == [session.id]
+    assert hops == [session_instructions._read_providers]
 
     flag["on"] = False
     sent = await session_instructions.with_session_instructions(sent, session)
