@@ -2479,6 +2479,19 @@ async def test_editor_resends_or_dismisses_one_undelivered_input(
         assert (await auth_client.delete(dismiss)).status_code == expected
 
     auth_client.headers["X-Forwarded-Email"] = "editor"
+    other_id = store.create_conversation().id
+    startup_permissions.grant("editor", other_id, LEVEL_EDIT)
+    other_input = _saved_input(store, other_id, "failed")
+    assert (await auth_client.post(resend.replace(session_id, other_id))).json() == {
+        "changed": False
+    }
+    assert (await auth_client.delete(dismiss.replace(session_id, other_id))).json() == {
+        "changed": False
+    }
+    assert store.get_item(session_id, second).status == "failed"
+    assert store.get_item(session_id, first).status == "failed"
+    assert store.get_item(other_id, other_input).status == "failed"
+
     stream = await start_session_stream_collector(session_id)
     try:
         assert (await auth_client.post(resend)).json() == {"changed": True}

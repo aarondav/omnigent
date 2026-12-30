@@ -4144,6 +4144,20 @@
         "title": "FailedEvent",
         "type": "object"
       },
+      "FailedInputActionResponse": {
+        "description": "Whether the requested undelivered message changed state.",
+        "properties": {
+          "changed": {
+            "title": "Changed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "changed"
+        ],
+        "title": "FailedInputActionResponse",
+        "type": "object"
+      },
       "FailedResponseObject": {
         "description": "Response payload for failures raised before response allocation.\n\nTransport and setup failures can terminate a turn before the harness has\nassigned the metadata required by `ResponseObject`. The remaining\nfields mirror that model so fully allocated failures retain their complete\nwire representation.",
         "properties": {
@@ -9870,6 +9884,7 @@
             "session.created": "#/components/schemas/SessionCreatedEvent",
             "session.heartbeat": "#/components/schemas/SessionHeartbeatEvent",
             "session.input.consumed": "#/components/schemas/SessionInputConsumedEvent",
+            "session.inputs.changed": "#/components/schemas/SessionInputsChangedEvent",
             "session.interrupted": "#/components/schemas/SessionInterruptedEvent",
             "session.journal.appended": "#/components/schemas/SessionJournalAppendedEvent",
             "session.mcp_startup": "#/components/schemas/SessionMcpStartupEvent",
@@ -9941,6 +9956,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionModelOptionsEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionInputsChangedEvent"
           },
           {
             "$ref": "#/components/schemas/SessionInputConsumedEvent"
@@ -12052,6 +12070,39 @@
           "data"
         ],
         "title": "SessionInputConsumedPayload",
+        "type": "object"
+      },
+      "SessionInputsChangedEvent": {
+        "description": "Refresh the saved input list after an editor resends or dismisses a message.",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.inputs.changed",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id"
+        ],
+        "title": "SessionInputsChangedEvent",
         "type": "object"
       },
       "SessionInterruptedEvent": {
@@ -26956,6 +27007,110 @@
           }
         },
         "summary": "Get Session Context Breakdown",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/failed-inputs/{pending_id}": {
+      "delete": {
+        "description": "Discard one undelivered input without sending it.",
+        "operationId": "dismiss_failed_input_v1_sessions__session_id__failed_inputs__pending_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "pending_id",
+            "required": true,
+            "schema": {
+              "title": "Pending Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedInputActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Dismiss Failed Input",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/failed-inputs/{pending_id}/retry": {
+      "post": {
+        "description": "Queue one undelivered input behind anything still waiting.",
+        "operationId": "retry_failed_input_v1_sessions__session_id__failed_inputs__pending_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "pending_id",
+            "required": true,
+            "schema": {
+              "title": "Pending Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedInputActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retry Failed Input",
         "tags": [
           "sessions"
         ]

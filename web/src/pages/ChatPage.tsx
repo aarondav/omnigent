@@ -120,6 +120,7 @@ import {
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
+import { FailedInputEditContext } from "@/components/chat/conversationScope";
 import { SideChatAnchorsProvider } from "@/components/chat/sideChatAnchors";
 import { getProject } from "@/lib/projectsApi";
 import {
@@ -1997,6 +1998,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
   const canAnswerApprovals = isEditorLevel(permissionLevel);
+  const canChangeFailedInputs = !permissionPending && !approvalsReadOnly && canAnswerApprovals;
   // A space filling the screen over this session can show this composer next to its Reply; the
   // composer then renders there, so the draft, sending and its controls stay this one's.
   const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
@@ -2055,27 +2057,29 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           >
             <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
               <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
-                <Transcript
-                  setConversationEl={setConversationEl}
-                  containerEl={containerEl}
-                  scroller={scroller}
-                  setScroller={setScroller}
-                  sendScrollNonce={sendScrollNonce}
-                  hasMoreHistory={hasMoreHistory}
-                  loadingMoreHistory={loadingMoreHistory}
-                  isMobileViewport={isMobileViewport}
-                  showsWorking={showsWorking}
-                  agentsError={agentsError}
-                  canGreetOwner={
-                    !disabled &&
-                    !composerReadOnly &&
-                    !permissionPending &&
-                    isOwnerLevel(permissionLevel)
-                  }
-                  sandboxLaunching={sandboxLaunching}
-                  spacerMeasureRef={spacerMeasureRef}
-                  readOnly={approvalsReadOnly || permissionPending || !canAnswerApprovals}
-                />
+                <FailedInputEditContext.Provider value={canChangeFailedInputs}>
+                  <Transcript
+                    setConversationEl={setConversationEl}
+                    containerEl={containerEl}
+                    scroller={scroller}
+                    setScroller={setScroller}
+                    sendScrollNonce={sendScrollNonce}
+                    hasMoreHistory={hasMoreHistory}
+                    loadingMoreHistory={loadingMoreHistory}
+                    isMobileViewport={isMobileViewport}
+                    showsWorking={showsWorking}
+                    agentsError={agentsError}
+                    canGreetOwner={
+                      !disabled &&
+                      !composerReadOnly &&
+                      !permissionPending &&
+                      isOwnerLevel(permissionLevel)
+                    }
+                    sandboxLaunching={sandboxLaunching}
+                    spacerMeasureRef={spacerMeasureRef}
+                    readOnly={approvalsReadOnly}
+                  />
+                </FailedInputEditContext.Provider>
               </ApprovalAnswerableContext.Provider>
             </EditSentMessageContext.Provider>
           </SideChatAnchorsProvider>

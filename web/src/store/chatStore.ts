@@ -6868,7 +6868,7 @@ function replayPendingInput(input: PendingInput): PendingUserMessage {
  *
  * @param id - Conversation/session id to re-read.
  */
-export async function refreshFailedInputs(id: string): Promise<void> {
+export async function refreshFailedInputs(id: string): Promise<PendingInput[] | undefined> {
   startupReadCount += 1;
   const read = startupReadCount;
   startupReads.set(id, read);
@@ -6901,6 +6901,7 @@ export async function refreshFailedInputs(id: string): Promise<void> {
         : pending,
     };
   });
+  return fresh.failedInputs;
 }
 
 /** Retries of a snapshot load that failed in a way a retry can fix. */

@@ -13,6 +13,9 @@ import { useChatStore } from "@/store/chatStore";
  */
 export const ConversationScopeContext = createContext<string | null>(null);
 
+/** Resend and Dismiss stay hidden until this pane knows the viewer may edit. */
+export const FailedInputEditContext = createContext(false);
+
 /**
  * The conversation id a bubble action should target: the scoped child when
  * inside a `ConversationScopeContext.Provider`, else the root store's active

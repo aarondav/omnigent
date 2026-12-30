@@ -1,7 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import {
+  ConversationScopeContext,
+  FailedInputEditContext,
+} from "@/components/chat/conversationScope";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ELICITATION_RESPONSE_PREFIX,
@@ -2122,18 +2125,25 @@ describe("undelivered startup messages", () => {
     const other = { ...lost, pendingId: "pending_second" };
     useChatStore.setState({ failedInputs: [lost, other] });
     const [first, second] = buildUndeliveredBubbles([lost, other], null);
-    const notice = (bubble: Bubble, readOnly = false) => (
+    const notice = (bubble: Bubble, canEdit: boolean) => (
       <MemoryRouter>
-        <BubbleView bubble={bubble} recoveryDisabled={readOnly} />
+        <FailedInputEditContext.Provider value={canEdit}>
+          <BubbleView bubble={bubble} />
+        </FailedInputEditContext.Provider>
       </MemoryRouter>
     );
-    const view = render(notice(first!, true));
+    const view = render(notice(first!, false));
     const actions = within(screen.getByTestId("message-undelivered"));
-    expect(actions.queryByRole("button")).toBeNull();
+    expect(actions.queryByRole("button", { name: "Resend" })).toBeNull();
+    expect(actions.queryByRole("button", { name: "Dismiss" })).toBeNull();
+    expect(actions.getByRole("button", { name: "Copy message to new session" })).toBeEnabled();
 
-    view.rerender(notice(first!));
+    view.rerender(notice(first!, true));
     const resend = actions.getByRole("button", { name: "Resend" });
     const dismiss = actions.getByRole("button", { name: "Dismiss" });
+    expect(dismiss).toHaveAttribute("title", expect.stringContaining("can't be undone"));
+    const onToast = vi.fn();
+    window.addEventListener("omnigent:toast", onToast, { once: true });
     const base = "/v1/sessions/conv_retry/failed-inputs";
     fetchMock.mockResolvedValueOnce(jsonResponse({ changed: false })).mockResolvedValueOnce(
       jsonResponse({
@@ -2152,7 +2162,21 @@ describe("undelivered startup messages", () => {
       expect.objectContaining({ method: "POST" }),
     );
 
-    view.rerender(notice(second!));
+    expect(onToast).not.toHaveBeenCalled();
+
+    view.rerender(notice(second!, true));
+    // A refused resend leaves the same message in the refreshed list.
+    fetchMock.mockResolvedValueOnce(jsonResponse({ changed: false })).mockResolvedValueOnce(
+      jsonResponse({
+        id: "conv_retry",
+        failed_inputs: [{ pending_id: other.pendingId, content: other.content }],
+      }),
+    );
+    fireEvent.click(actions.getByRole("button", { name: "Resend" }));
+    await waitFor(() => expect(onToast).toHaveBeenCalledOnce());
+    expect(onToast.mock.calls[0][0].detail.content).toContain("already waiting");
+    expect(useChatStore.getState().failedInputs).toEqual([other]);
+
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ changed: true }))
       .mockResolvedValueOnce(jsonResponse({ id: "conv_retry", failed_inputs: [] }));

@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { CircleAlertIcon } from "lucide-react";
+import { FailedInputEditContext } from "@/components/chat/conversationScope";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { PENDING_FILE_PREFIX, type MessageContentBlock } from "@/lib/blocks";
@@ -42,33 +43,40 @@ async function recoverAttachments(
  *
  * @param sessionId - The session the message was saved in.
  * @param pendingId - The pending id from the failed input snapshot.
- * @param canEdit - Whether this session allows the viewer to take recovery actions.
  * @param text - The message text, as the bubble's Copy action copies it.
  * @param content - The message blocks; uploaded attachments are downloaded.
  */
 export function UndeliveredMessageNotice({
   sessionId,
   pendingId,
-  canEdit,
   text,
   content,
 }: {
   sessionId: string | null;
   pendingId: string;
-  canEdit: boolean;
   text: string;
   content: MessageContentBlock[];
 }) {
   const navigate = useNavigate();
+  const canEdit = useContext(FailedInputEditContext);
   const [busy, setBusy] = useState(false);
 
   async function handleAction(action: "resend" | "dismiss") {
     if (!sessionId) return;
     setBusy(true);
     try {
-      await changeFailedInput(sessionId, pendingId, action);
-      // Another client may have handled it already. Refresh for either result.
-      await refreshFailedInputs(sessionId);
+      const changed = await changeFailedInput(sessionId, pendingId, action);
+      const failed = await refreshFailedInputs(sessionId);
+      // A full queue leaves the message failed. A stale action finds it gone.
+      if (
+        action === "resend" &&
+        !changed &&
+        failed?.some((input) => input.pendingId === pendingId)
+      ) {
+        showToast(
+          "Too many messages are already waiting. Wait for the agent to take them, then send again.",
+        );
+      }
     } catch {
       showToast(`Couldn't ${action} the message. Try again.`);
     } finally {
@@ -99,23 +107,23 @@ export function UndeliveredMessageNotice({
     >
       <CircleAlertIcon size={12} aria-hidden />
       Not delivered
-      {canEdit && (
+      {canEdit && sessionId && pendingId && (
         <>
-          {sessionId && pendingId && (
-            <>
-              <Button {...actionProps} onClick={() => void handleAction("resend")}>
-                Resend
-              </Button>
-              <Button {...actionProps} onClick={() => void handleAction("dismiss")}>
-                Dismiss
-              </Button>
-            </>
-          )}
-          <Button {...actionProps} onClick={() => void startNewSession()}>
-            Copy message to new session
+          <Button {...actionProps} onClick={() => void handleAction("resend")}>
+            Resend
+          </Button>
+          <Button
+            {...actionProps}
+            title="Dismissing this message can't be undone."
+            onClick={() => void handleAction("dismiss")}
+          >
+            Dismiss
           </Button>
         </>
       )}
+      <Button {...actionProps} onClick={() => void startNewSession()}>
+        Copy message to new session
+      </Button>
     </div>
   );
 }

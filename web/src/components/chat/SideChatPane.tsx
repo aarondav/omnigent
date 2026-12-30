@@ -181,7 +181,10 @@ import {
   useSessionReviewComments,
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
-import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import {
+  ConversationScopeContext,
+  FailedInputEditContext,
+} from "@/components/chat/conversationScope";
 import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
 
 /** The block field that marks it as copied into a side chat. */
@@ -742,6 +745,8 @@ export function SideChatPane({
     </div>
   );
 
+  const canChangeFailedInputs =
+    !readOnly && !sessionLoading && !!session && isEditorLevel(session.permissionLevel);
   if (composerOnly) {
     return (
       <SideChatScopes childId={childId}>
@@ -840,17 +845,17 @@ export function SideChatPane({
                 <FactoryTicketLinksProvider sessionId={childId}>
                   <FactoryCardPinsProvider pins={factoryPins}>
                     <TraceExpansionContext.Provider value={pauseFollowTail}>
-                      {bubbles.map((bubble, index) => (
-                        <BubbleView
-                          key={bubbleKey(bubble)}
-                          bubble={bubble}
-                          isLastAssistant={index === lastAssistantIndex}
-                          showsWorking={showsWorking}
-                          recoveryDisabled={
-                            readOnly || !session || !isEditorLevel(session.permissionLevel)
-                          }
-                        />
-                      ))}
+                      <FailedInputEditContext.Provider value={canChangeFailedInputs}>
+                        {bubbles.map((bubble, index) => (
+                          <BubbleView
+                            key={bubbleKey(bubble)}
+                            bubble={bubble}
+                            isLastAssistant={index === lastAssistantIndex}
+                            showsWorking={showsWorking}
+                            recoveryDisabled={readOnly}
+                          />
+                        ))}
+                      </FailedInputEditContext.Provider>
                     </TraceExpansionContext.Provider>
                     {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
                     <PinnedFactoryCards pins={factoryPins} />
