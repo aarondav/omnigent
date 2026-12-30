@@ -5873,12 +5873,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             label = session.get(
                 SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
             )
-            waiting = _count_waiting_input_rows(
-                session,
-                conversation_id,
-                label.value if label is not None else None,
-                limit=_PENDING_INPUT_TRANSACTION_ROWS,
-            )
+            startup_state = label.value if label is not None else None
+            delivery_enabled = self.saved_message_delivery_enabled
+            queued = None
+            if delivery_enabled is not None and delivery_enabled():
+                queued = _count_waiting_inputs(
+                    session,
+                    conversation_id,
+                    startup_state,
+                    decode_data=self._decode_item_data_batch,
+                )
+                waiting = queued.total
+            else:
+                waiting = _count_waiting_input_rows(
+                    session,
+                    conversation_id,
+                    startup_state,
+                    limit=_PENDING_INPUT_TRANSACTION_ROWS,
+                )
             room = min(MAX_PENDING_INPUTS - waiting, _PENDING_INPUT_TRANSACTION_ROWS - waiting)
             if room <= 0:
                 return 0
@@ -5889,9 +5901,26 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
             )
-            for row in retried:
+            if queued is None:
+                for row in retried:
+                    row.status = encode_item_status("in_progress")
+                return len(retried)
+            if not retried:
+                return 0
+            promoted = 0
+            decoded = self._decode_item_data_batch([row.data for row in retried])
+            for row, data in zip(retried, decoded, strict=True):
+                sender_class = input_class(json.loads(data))
+                try:
+                    queued.check_room(sender_class, row.created_by)
+                except OmnigentError as error:
+                    if error.code != ErrorCode.CONFLICT:
+                        raise
+                    continue
                 row.status = encode_item_status("in_progress")
-            return len(retried)
+                queued.add(sender_class, row.created_by)
+                promoted += 1
+            return promoted
 
         return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
 

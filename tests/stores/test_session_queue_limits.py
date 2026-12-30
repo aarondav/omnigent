@@ -10,6 +10,7 @@ from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
+from omnigent.runtime.queue_limits import input_class, input_class_from_model
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
@@ -65,6 +66,24 @@ def _message(
             origin=origin or ("runtime" if sender_class == "runtime" else None),
             startup_options=options,
         ),
+    )
+
+
+@pytest.mark.parametrize("stamped", [False, True], ids=["legacy", "stamped"])
+def test_model_and_dict_sender_classification_agree(stamped: bool) -> None:
+    data = MessageData(
+        role="user",
+        content=[{"type": "input_text", "text": "Classify only the provenance"}],
+        origin="session_message",
+        user_authored=True,
+        startup_options=StartupInputOptions(sender_class="person", user_authored=True)
+        if stamped
+        else None,
+    )
+    assert (
+        input_class_from_model(data)
+        == input_class(data.model_dump())
+        == ("person" if stamped else "agent")
     )
 
 

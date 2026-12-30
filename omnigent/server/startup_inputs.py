@@ -36,7 +36,7 @@ from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
-from omnigent.runtime.queue_limits import InputClass, input_class
+from omnigent.runtime.queue_limits import InputClass, input_class_from_model
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
@@ -262,7 +262,7 @@ async def restore_pending_inputs(
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
                 state_at_submit="startup",
-                sender_class=input_class(item.data.model_dump()),
+                sender_class=input_class_from_model(item.data),
                 check_limits=False,
             )
             # A receipt can settle this input after the list read and clear its
@@ -1823,7 +1823,7 @@ class ManagedStartupInputs:
                 factory_connection_delivery=(
                     options.factory_connection_delivery if options else None
                 ),
-                sender_class=input_class(item.data.model_dump()),
+                sender_class=input_class_from_model(item.data),
                 user_authored=bool(
                     options
                     and options.user_authored

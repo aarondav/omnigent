@@ -1195,6 +1195,43 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
     ]
 
 
+@pytest.mark.parametrize(
+    "sender_class,waiting_count,failed_count,promoted",
+    [("person", 20, 1, 0), ("agent", 50, 1, 0), ("person", 19, 2, 1)],
+    ids=["person-full", "agent-full", "person-last-slot"],
+)
+def test_retry_respects_sender_caps(db_uri, sender_class, waiting_count, failed_count, promoted):
+    store = SqlAlchemyConversationStore(db_uri)
+    store.saved_message_delivery_enabled = lambda: True
+    conversation = store.create_conversation(labels={STARTUP_LABEL: "pending"})
+    item = _input(created_by="person@example.com")
+    item.data.startup_options = StartupInputOptions(
+        sender_class=sender_class, user_authored=sender_class == "person"
+    )
+    failed = seed_saved_inputs(
+        store,
+        conversation.id,
+        [
+            item.model_copy(update={"status": "failed", "stable_id": uuid4().hex})
+            for _ in range(failed_count)
+        ],
+    )
+    seed_saved_inputs(
+        store,
+        conversation.id,
+        [item.model_copy(update={"stable_id": uuid4().hex}) for _ in range(waiting_count)],
+    )
+
+    assert store.retry_pending_inputs(conversation.id) == promoted
+    assert [store.get_item(conversation.id, row.id).status for row in failed] == [
+        "in_progress" if index < promoted else "failed" for index in range(failed_count)
+    ]
+    assert (
+        sum(row.status == "in_progress" for row in store.list_pending_inputs(conversation.id))
+        == waiting_count + promoted
+    )
+
+
 def test_retry_plan_avoids_transcript_history(db_uri):
     # A position-index scan can hide behind a small retry result as transcript history grows.
     store = SqlAlchemyConversationStore(db_uri)
@@ -1227,8 +1264,12 @@ def test_retry_plan_avoids_transcript_history(db_uri):
         assert store.retry_pending_inputs(conversation.id) == 1
     finally:
         event.remove(store._conv_engine, "before_cursor_execute", capture)
-    # The final read loads the failed row; waiting counts need only IDs.
-    assert all("conversation_items.data" not in statement for statement, _ in statements[:-1])
+    # The final read loads the failed row; admission reads only its three required columns.
+    assert all(
+        statement.split("FROM", 1)[0].strip()
+        == "SELECT conversation_items.id, conversation_items.created_by, conversation_items.data"
+        for statement, _ in statements[:-1]
+    )
     with store._conv_engine.connect() as connection:
         if dialect == "postgresql":
             connection.exec_driver_sql("ANALYZE conversation_items")

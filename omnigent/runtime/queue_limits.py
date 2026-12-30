@@ -4,7 +4,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from omnigent.entities.conversation import InputClass
+from omnigent.entities.conversation import InputClass, ItemData
 from omnigent.errors import ErrorCode, OmnigentError
 
 PERSON_CAP = 20
@@ -33,6 +33,28 @@ def input_class(data: Mapping[str, Any]) -> InputClass:
     if options and not options.get("user_authored"):
         return "agent"
     return "person"
+
+
+def input_class_from_model(data: ItemData) -> InputClass:
+    """Classify from provenance attributes without traversing the model's payload."""
+    options = getattr(data, "startup_options", None)
+    return input_class(
+        {
+            "startup_options": {
+                "sender_class": options.sender_class,
+                "automatic": options.automatic,
+                "scheduled_run": options.scheduled_run,
+                "factory_delivery": options.factory_delivery,
+                "user_authored": options.user_authored,
+            }
+            if options is not None
+            else None,
+            "origin": getattr(data, "origin", None),
+            "is_meta": getattr(data, "is_meta", False),
+            "role": getattr(data, "role", None),
+            "user_authored": getattr(data, "user_authored", False),
+        }
+    )
 
 
 @dataclass(frozen=True)
