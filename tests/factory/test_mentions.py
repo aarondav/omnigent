@@ -221,3 +221,12 @@ def test_event_view_discards_stored_person_mention_metadata() -> None:
         "text": "No mention here.",
         "audience": "human",
     }
+
+
+def test_quoted_mentions_do_not_route_but_authored_mentions_still_do() -> None:
+    """Reply quotes must not notify their original role or person recipients again."""
+    text = "> @Reviewer asked @alice@example.com\n>\n  >> @Reviewer\n\n@Lead ask @bob@example.com"
+    roles = {"reviewer": "Reviewer", "lead": "Lead"}
+    assert mentioned_roles(text, roles) == ["lead"]
+    assert mentioned_roles(text, roles, strict=True) == ["lead"]
+    assert mentioned_people(text, ["alice@example.com", "bob@example.com"]) == ["bob@example.com"]

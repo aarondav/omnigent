@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping, Set
 
+_QUOTED_LINE = re.compile(r"(?m)^ {0,3}>[^\n]*")
 _NAME_SPLIT = re.compile(r"[._\-+]+")
 _LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -132,7 +133,9 @@ def mentioned_people(text: str, people: Iterable[str], *, roles: Iterable[str] =
     """
     if "@" not in text:
         return []
-    return _first_mentions(text, _aliases(people, {role.casefold() for role in roles}))
+    return _first_mentions(
+        _QUOTED_LINE.sub("", text), _aliases(people, {role.casefold() for role in roles})
+    )
 
 
 def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False) -> list[str]:
@@ -143,6 +146,8 @@ def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False
     """
     if "@" not in text:
         return []
+    # Quoted words belong to the original author and must not page their recipients again.
+    text = _QUOTED_LINE.sub("", text)
     # Blanking a URL first could turn a line inside a code block into a closing fence.
     visible = (
         _EMAIL_MENTION.sub(" ", _URL.sub(_after_url, outside_markdown_code(text)))
