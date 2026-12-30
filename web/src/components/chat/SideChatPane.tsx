@@ -38,7 +38,7 @@ import {
   useFactoryQuestionComposer,
 } from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
-import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { isEditorLevel, LEVEL_OWNER } from "@/lib/permissionsApi";
 import {
   type Bubble,
   type BubbleCache,
@@ -846,7 +846,9 @@ export function SideChatPane({
                           bubble={bubble}
                           isLastAssistant={index === lastAssistantIndex}
                           showsWorking={showsWorking}
-                          recoveryDisabled={readOnly}
+                          recoveryDisabled={
+                            readOnly || !session || !isEditorLevel(session.permissionLevel)
+                          }
                         />
                       ))}
                     </TraceExpansionContext.Provider>

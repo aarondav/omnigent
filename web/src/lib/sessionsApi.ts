@@ -2372,6 +2372,26 @@ export function sendUserMessage(
   });
 }
 
+/** A stale notice returns false when another client already handled the input. */
+export async function changeFailedInput(
+  sessionId: string,
+  pendingId: string,
+  action: "resend" | "dismiss",
+): Promise<boolean> {
+  const path = `/v1/sessions/${encodeURIComponent(sessionId)}/failed-inputs/${encodeURIComponent(pendingId)}`;
+  // Both only act on a still-failed input, so a retried request can't apply twice.
+  const replaces = `failed-input:${pendingId}:state`;
+  const response =
+    action === "resend"
+      ? await authenticatedFetch(`${path}/retry`, {
+          method: "POST",
+          retryRateLimited: true,
+          replaces,
+        })
+      : await authenticatedFetch(path, { method: "DELETE", retryRateLimited: true, replaces });
+  return (await readJsonOrThrow<{ changed: boolean }>(response)).changed;
+}
+
 /** Reconnect or relaunch the existing runner without replaying user input. */
 export function retrySession(sessionId: string): Promise<PostEventResponse> {
   // Replayed after a rate limit, it could restart work the user has moved past.

@@ -2118,6 +2118,52 @@ describe("undelivered startup messages", () => {
     );
   });
 
+  it("lets only editors resend or dismiss one undelivered message and refreshes stale results", async () => {
+    const other = { ...lost, pendingId: "pending_second" };
+    useChatStore.setState({ failedInputs: [lost, other] });
+    const [first, second] = buildUndeliveredBubbles([lost, other], null);
+    const notice = (bubble: Bubble, readOnly = false) => (
+      <MemoryRouter>
+        <BubbleView bubble={bubble} recoveryDisabled={readOnly} />
+      </MemoryRouter>
+    );
+    const view = render(notice(first!, true));
+    const actions = within(screen.getByTestId("message-undelivered"));
+    expect(actions.queryByRole("button")).toBeNull();
+
+    view.rerender(notice(first!));
+    const resend = actions.getByRole("button", { name: "Resend" });
+    const dismiss = actions.getByRole("button", { name: "Dismiss" });
+    const base = "/v1/sessions/conv_retry/failed-inputs";
+    fetchMock.mockResolvedValueOnce(jsonResponse({ changed: false })).mockResolvedValueOnce(
+      jsonResponse({
+        id: "conv_retry",
+        pending_inputs: [{ pending_id: lost.pendingId, content: lost.content }],
+        failed_inputs: [{ pending_id: other.pendingId, content: other.content }],
+      }),
+    );
+    fireEvent.click(resend);
+    expect(resend).toBeDisabled();
+    expect(dismiss).toBeDisabled();
+    await waitFor(() => expect(useChatStore.getState().failedInputs).toEqual([other]));
+    expect(useChatStore.getState().pendingUserMessages).toMatchObject([{ tempId: lost.pendingId }]);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${base}/pending_first/retry`,
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    view.rerender(notice(second!));
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ changed: true }))
+      .mockResolvedValueOnce(jsonResponse({ id: "conv_retry", failed_inputs: [] }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(useChatStore.getState().failedInputs).toEqual([]));
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${base}/pending_second`,
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
+
   it("start a new session carrying the text and the attachments that download", async () => {
     function LocationProbe() {
       const location = useLocation();

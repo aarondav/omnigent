@@ -1780,6 +1780,19 @@ def _count_waiting_inputs(
     return waiting
 
 
+def _admit_retry(queued: WaitingInputs, data: str, created_by: str | None) -> bool:
+    """Reserve a sender slot for this retry, leaving capped senders' inputs failed."""
+    sender_class = input_class(json.loads(data))
+    try:
+        queued.check_room(sender_class, created_by)
+    except OmnigentError as error:
+        if error.code != ErrorCode.CONFLICT:
+            raise
+        return False
+    queued.add(sender_class, created_by)
+    return True
+
+
 def _pending_input_status_query(conversation_id: str, status: int, limit: int) -> Select:
     return (
         select(SqlConversationItem)
@@ -5872,37 +5885,60 @@ class SqlAlchemyConversationStore(ConversationStore):
                         neighbors[item_id][direction].append(neighbor_id)
         return items, neighbors
 
+    def failed_input_key(self, conversation_id: str, pending_id: str) -> tuple[str, int] | None:
+        from omnigent.runtime.pending_inputs import make_pending_id
+
+        # Pending ids are one-way. The status index covers both key columns,
+        # even when retained failures fill the entire storage allowance.
+        query = _pending_input_status_query(
+            conversation_id, encode_item_status("failed"), MAX_STORED_PENDING_INPUTS
+        ).with_only_columns(SqlConversationItem.id, SqlConversationItem.created_at)
+        with self._conv_session("failed_input_key") as session:
+            for item_id, created_at in session.execute(query):
+                if make_pending_id(conversation_id, item_id) == pending_id:
+                    return item_id, created_at
+        return None
+
+    def _retry_uses_saved_delivery(self, saved_delivery: bool | None) -> bool:
+        if saved_delivery is not None:
+            return saved_delivery
+        enabled = self.saved_message_delivery_enabled
+        return enabled is not None and enabled()
+
+    def _retry_room(
+        self, session: Session, conversation_id: str, *, saved_delivery: bool
+    ) -> tuple[int, WaitingInputs | None]:
+        """Count available slots and, with saved delivery, senders under the queue lock."""
+        label = session.get(
+            SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
+        )
+        startup_state = label.value if label is not None else None
+        queued = None
+        if saved_delivery:
+            queued = _count_waiting_inputs(
+                session,
+                conversation_id,
+                startup_state,
+                decode_data=self._decode_item_data_batch,
+            )
+            waiting = queued.total
+        else:
+            waiting = _count_waiting_input_rows(
+                session, conversation_id, startup_state, limit=_PENDING_INPUT_TRANSACTION_ROWS
+            )
+        room = min(MAX_PENDING_INPUTS - waiting, _PENDING_INPUT_TRANSACTION_ROWS - waiting)
+        return room, queued
+
     def retry_pending_inputs(
         self, conversation_id: str, *, saved_delivery: bool | None = None
     ) -> int:
         def write(session: Session) -> int:
             self._lock_conversation(session, conversation_id)
-            label = session.get(
-                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
+            room, queued = self._retry_room(
+                session,
+                conversation_id,
+                saved_delivery=self._retry_uses_saved_delivery(saved_delivery),
             )
-            startup_state = label.value if label is not None else None
-            delivery_enabled = self.saved_message_delivery_enabled
-            queued = None
-            if (
-                saved_delivery
-                if saved_delivery is not None
-                else delivery_enabled is not None and delivery_enabled()
-            ):
-                queued = _count_waiting_inputs(
-                    session,
-                    conversation_id,
-                    startup_state,
-                    decode_data=self._decode_item_data_batch,
-                )
-                waiting = queued.total
-            else:
-                waiting = _count_waiting_input_rows(
-                    session,
-                    conversation_id,
-                    startup_state,
-                    limit=_PENDING_INPUT_TRANSACTION_ROWS,
-                )
-            room = min(MAX_PENDING_INPUTS - waiting, _PENDING_INPUT_TRANSACTION_ROWS - waiting)
             if room <= 0:
                 return 0
             retried = list(
@@ -5921,16 +5957,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             promoted = 0
             decoded = self._decode_item_data_batch([row.data for row in retried])
             for row, data in zip(retried, decoded, strict=True):
-                sender_class = input_class(json.loads(data))
-                try:
-                    queued.check_room(sender_class, row.created_by)
-                except OmnigentError as error:
-                    if error.code != ErrorCode.CONFLICT:
-                        raise
-                    continue
-                row.status = encode_item_status("in_progress")
-                queued.add(sender_class, row.created_by)
-                promoted += 1
+                if _admit_retry(queued, data, row.created_by):
+                    row.status = encode_item_status("in_progress")
+                    promoted += 1
             return promoted
 
         return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
@@ -6000,6 +6029,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         expired_since: int | None = None,
         created_at: int | None = None,
         label_change: LabelChange | None = None,
+        move_to_end: bool = False,
+        saved_delivery: bool | None = None,
     ) -> bool:
         from omnigent.stores.automatic_updates import (
             EXPIRED_AUTOMATIC_LABEL,
@@ -6018,20 +6049,49 @@ class SqlAlchemyConversationStore(ConversationStore):
         if created_at is not None:
             # The full primary key lets a created_at-partitioned table touch one partition.
             match = (*match, SqlConversationItem.created_at == created_at)
-        statement = (
-            delete(SqlConversationItem).where(*match)
-            if status is None
-            else update(SqlConversationItem)
-            .where(*match)
-            .values(status=encode_item_status(status))
-        )
+        if move_to_end and (expected != "failed" or status != "in_progress"):
+            raise ValueError("Only a failed input can be resent at the end of the queue")
 
         def write(session: Session) -> bool:
             # Settlement decides from the statuses it reads under this lock, so a
             # transition must not slip between its read and its deletes.
-            self._lock_conversation(session, conversation_id)
+            values = {"status": encode_item_status(status)} if status is not None else {}
+            conversation = None
+            if move_to_end:
+                conversation, _ = self._lock_and_load_conversation(session, conversation_id)
+                if conversation is None:
+                    return False
+                if self._retry_uses_saved_delivery(saved_delivery):
+                    room, queued = self._retry_room(session, conversation_id, saved_delivery=True)
+                    if room <= 0:
+                        return False
+                    assert queued is not None
+                    row = session.execute(
+                        select(SqlConversationItem.created_by, SqlConversationItem.data)
+                        .where(*match)
+                        .limit(1)
+                    ).first()
+                    if row is None:
+                        return False
+                    [data] = self._decode_item_data_batch([row.data])
+                    if not _admit_retry(queued, data, row.created_by):
+                        return False
+                position = conversation.next_position
+                if position is None:
+                    position = _last_item_position(session, conversation_id) + 1
+                values["position"] = position
+            else:
+                self._lock_conversation(session, conversation_id)
+
+            statement = (
+                delete(SqlConversationItem).where(*match)
+                if status is None
+                else update(SqlConversationItem).where(*match).values(**values)
+            )
             result = cast("CursorResult[Any]", session.execute(statement))
             dropped = result.rowcount > 0
+            if dropped and conversation is not None:
+                conversation.next_position = values["position"] + 1
             if dropped and label_change is not None:
                 self._apply_label_change(session, conversation_id, label_change)
             if dropped and expired_since is not None:

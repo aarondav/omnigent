@@ -2074,7 +2074,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                   }
                   sandboxLaunching={sandboxLaunching}
                   spacerMeasureRef={spacerMeasureRef}
-                  readOnly={approvalsReadOnly}
+                  readOnly={approvalsReadOnly || permissionPending || !canAnswerApprovals}
                 />
               </ApprovalAnswerableContext.Provider>
             </EditSentMessageContext.Provider>

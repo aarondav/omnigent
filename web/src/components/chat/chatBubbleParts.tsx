@@ -1163,7 +1163,9 @@ export const BubbleView = memo(
     /** Hide retry/recovery controls when the surrounding session is sealed. */
     recoveryDisabled?: boolean;
   }) {
-    if (bubble.kind === "user") return <UserBubble bubble={bubble} />;
+    if (bubble.kind === "user") {
+      return <UserBubble bubble={bubble} recoveryDisabled={recoveryDisabled} />;
+    }
     if (bubble.kind === "compaction_loading") {
       return <CompactionLoadingIndicator createdAtS={bubble.createdAtS} />;
     }
@@ -1373,9 +1375,11 @@ const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
 function UserBubble({
   bubble,
+  recoveryDisabled,
   skipTicketUpdates = false,
 }: {
   bubble: Extract<Bubble, { kind: "user" }>;
+  recoveryDisabled: boolean;
   skipTicketUpdates?: boolean;
 }) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
@@ -1440,7 +1444,13 @@ function UserBubble({
         </div>
       )}
       {bubble.undelivered && (
-        <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
+        <UndeliveredMessageNotice
+          sessionId={sessionId}
+          pendingId={bubble.itemId}
+          canEdit={!recoveryDisabled}
+          text={text}
+          content={bubble.content}
+        />
       )}
       {bubble.rateLimited !== undefined && <RateLimitedSendNotice send={bubble.rateLimited} />}
       {bubble.pending && bubble.stillSending && (
@@ -1563,7 +1573,9 @@ function UserBubble({
         pending={bubble.pending === true}
         deliveryState={bubble.pending ? messageState : undefined}
         onClick={bubble.pending ? toggleActions : undefined}
-        fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
+        fallback={
+          <UserBubble bubble={bubble} recoveryDisabled={recoveryDisabled} skipTicketUpdates />
+        }
       />
     );
   }

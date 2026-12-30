@@ -45,6 +45,7 @@ import type {
   SessionModelOptionsEvent,
   SessionCreatedEvent,
   SessionInputConsumedEvent,
+  SessionInputsChangedEvent,
   SessionInterruptedEvent,
   SessionPresenceEvent,
   SessionResource,
@@ -859,6 +860,11 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       conversationId,
       servers,
     } satisfies SessionMcpStartupEvent;
+  }
+  if (eventType === "session.inputs.changed") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    return { type: "session_inputs_changed", conversationId } satisfies SessionInputsChangedEvent;
   }
   if (eventType === "session.input.consumed") {
     // Nested envelope: `{type, data: {item_id, type, data}}`.

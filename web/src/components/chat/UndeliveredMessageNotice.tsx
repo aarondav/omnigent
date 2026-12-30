@@ -6,6 +6,8 @@ import { PENDING_FILE_PREFIX, type MessageContentBlock } from "@/lib/blocks";
 import { downloadSessionFile } from "@/lib/filesApi";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import { useNavigate } from "@/lib/routing";
+import { changeFailedInput } from "@/lib/sessionsApi";
+import { refreshFailedInputs } from "@/store/chatStore";
 
 /**
  * Download a message's uploaded attachments so a new session can send them again.
@@ -39,23 +41,43 @@ async function recoverAttachments(
  * Recovery actions for a startup input that was never delivered.
  *
  * @param sessionId - The session the message was saved in.
+ * @param pendingId - The pending id from the failed input snapshot.
+ * @param canEdit - Whether this session allows the viewer to take recovery actions.
  * @param text - The message text, as the bubble's Copy action copies it.
  * @param content - The message blocks; uploaded attachments are downloaded.
  */
 export function UndeliveredMessageNotice({
   sessionId,
+  pendingId,
+  canEdit,
   text,
   content,
 }: {
   sessionId: string | null;
+  pendingId: string;
+  canEdit: boolean;
   text: string;
   content: MessageContentBlock[];
 }) {
   const navigate = useNavigate();
-  const [starting, setStarting] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function handleAction(action: "resend" | "dismiss") {
+    if (!sessionId) return;
+    setBusy(true);
+    try {
+      await changeFailedInput(sessionId, pendingId, action);
+      // Another client may have handled it already. Refresh for either result.
+      await refreshFailedInputs(sessionId);
+    } catch {
+      showToast(`Couldn't ${action} the message. Try again.`);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function startNewSession() {
-    setStarting(true);
+    setBusy(true);
     const { files, missing } = await recoverAttachments(sessionId, content);
     if (missing.length > 0) {
       showToast(`Couldn't copy ${missing.join(", ")}. Attach again before you send.`);
@@ -63,22 +85,37 @@ export function UndeliveredMessageNotice({
     navigate(newSessionLocation(text, files));
   }
 
+  const actionProps = {
+    variant: "link",
+    size: "xs",
+    className: "h-auto px-1 text-[11px] text-destructive underline underline-offset-2",
+    disabled: busy,
+  } as const;
+
   return (
     <div
-      className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-destructive"
+      className="flex flex-wrap items-center gap-1 pt-1 text-[11px] leading-4 text-destructive"
       data-testid="message-undelivered"
     >
       <CircleAlertIcon size={12} aria-hidden />
       Not delivered
-      <Button
-        variant="link"
-        size="xs"
-        className="h-auto px-1 text-[11px] text-destructive underline underline-offset-2"
-        disabled={starting}
-        onClick={() => void startNewSession()}
-      >
-        Copy message to new session
-      </Button>
+      {canEdit && (
+        <>
+          {sessionId && pendingId && (
+            <>
+              <Button {...actionProps} onClick={() => void handleAction("resend")}>
+                Resend
+              </Button>
+              <Button {...actionProps} onClick={() => void handleAction("dismiss")}>
+                Dismiss
+              </Button>
+            </>
+          )}
+          <Button {...actionProps} onClick={() => void startNewSession()}>
+            Copy message to new session
+          </Button>
+        </>
+      )}
     </div>
   );
 }

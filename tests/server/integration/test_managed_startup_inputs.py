@@ -39,6 +39,7 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import new_move_claim, parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
@@ -72,6 +73,7 @@ from tests.server.helpers import (
     create_test_agent,
     install_recording_runner,
     observe_activity,
+    start_session_stream_collector,
 )
 from tests.server.integration.test_managed_launch_failure_teardown import (
     _Env,
@@ -2424,6 +2426,83 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     assert (
         await startup._recover_session(env.app, session_id, _connect_host(env, host_id)) is False
     )
+
+
+async def test_resend_leaves_input_failed_when_original_sender_is_full(teardown_env: _Env) -> None:
+    env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    session_id = env.conv_store.create_conversation().id
+    failed, *_ = seed_saved_inputs(
+        env.conv_store,
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="failed" if index == 0 else "in_progress",
+                stable_id=uuid4().hex,
+                created_by="person@example.com",
+                data=MessageData(**_INPUT["data"], user_authored=True),
+            )
+            for index in range(21)
+        ],
+    )
+    pending_id = pending_inputs.make_pending_id(session_id, failed.id)
+    response = await env.client.post(f"/v1/sessions/{session_id}/failed-inputs/{pending_id}/retry")
+    assert response.json() == {"changed": False}
+    assert env.conv_store.get_item(session_id, failed.id).status == "failed"
+
+
+@pytest.mark.parametrize("features", ["", "saved_message_delivery"])
+async def test_editor_resends_or_dismisses_one_undelivered_input(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    startup_permissions: SqlAlchemyPermissionStore,
+    features: str,
+) -> None:
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    store = auth_app.state.startup_inputs.conversations
+    session_id = store.create_conversation().id
+    startup_permissions.grant("editor", session_id, LEVEL_EDIT)
+    startup_permissions.grant("viewer", session_id, LEVEL_READ)
+    first = _saved_input(store, session_id, "failed")
+    second = _saved_input(store, session_id, "failed")
+    waiting = _saved_input(store, session_id, "in_progress")
+    base = f"/v1/sessions/{session_id}/failed-inputs"
+    resend = f"{base}/{pending_inputs.make_pending_id(session_id, second)}/retry"
+    dismiss = f"{base}/{pending_inputs.make_pending_id(session_id, first)}"
+    for user, expected in (("viewer", 403), ("stranger", 404)):
+        auth_client.headers["X-Forwarded-Email"] = user
+        assert (await auth_client.post(resend)).status_code == expected
+        assert (await auth_client.delete(dismiss)).status_code == expected
+
+    auth_client.headers["X-Forwarded-Email"] = "editor"
+    stream = await start_session_stream_collector(session_id)
+    try:
+        assert (await auth_client.post(resend)).json() == {"changed": True}
+        assert (await stream.next_event())["type"] == "session.inputs.changed"
+        assert [(item.id, item.status) for item in store.list_pending_inputs(session_id)] == [
+            (first, "failed"),
+            (waiting, "in_progress"),
+            (second, "in_progress"),
+        ]
+        assert (await auth_client.post(resend)).json() == {"changed": False}
+        with recorded_statements(engines=[store._conv_engine]) as statements:
+            assert (await auth_client.delete(dismiss)).json() == {"changed": True}
+        [lookup] = [
+            sql
+            for sql in statements
+            if sql.startswith("SELECT") and "FROM conversation_items" in sql
+        ]
+        assert "LIMIT" in lookup and "conversation_items.status =" in lookup
+        assert "conversation_items.data" not in lookup
+        assert (await stream.next_event())["type"] == "session.inputs.changed"
+        assert store.get_item(session_id, first) is None
+        assert (await auth_client.delete(dismiss)).json() == {"changed": False}
+    finally:
+        await stream.stop()
 
 
 @pytest.mark.parametrize("delivery_enabled", [False, True])

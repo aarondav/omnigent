@@ -35,7 +35,7 @@ from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-from omnigent.runtime import pending_inputs
+from omnigent.runtime import pending_inputs, session_stream
 from omnigent.runtime.queue_limits import InputClass, input_class_from_model
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -48,7 +48,12 @@ from omnigent.server.scheduled.telemetry import (
     scheduled_run_scope,
     start_fire_stage,
 )
-from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
+from omnigent.server.schemas import (
+    ErrorDetail,
+    SessionEventInput,
+    SessionInputsChangedEvent,
+    SessionStartupInput,
+)
 from omnigent.server.session_wake import start_held_turn_wake
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
@@ -1213,9 +1218,13 @@ class ManagedStartupInputs:
         )
         return host is not None and host_is_live(host)
 
-    async def has_undelivered(self, session_id: str) -> bool:
+    async def has_undelivered(
+        self, session_id: str, *, saved_delivery: bool | None = None
+    ) -> bool:
         """Whether a saved input is still to be delivered (or confirmed) here."""
-        delivery_enabled = self.conversations.saved_message_delivery_enabled
+        if saved_delivery is None:
+            delivery_enabled = self.conversations.saved_message_delivery_enabled
+            saved_delivery = delivery_enabled is not None and delivery_enabled()
         items = (
             await asyncio.to_thread(
                 self.conversations.list_pending_inputs_by_status,
@@ -1223,7 +1232,7 @@ class ManagedStartupInputs:
                 statuses=("in_progress", "incomplete"),
                 limit=1,
             )
-            if delivery_enabled is not None and delivery_enabled()
+            if saved_delivery
             else await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         )
         return any(item.status in ("in_progress", "incomplete") for item in items)
@@ -1542,7 +1551,7 @@ class ManagedStartupInputs:
         wake = asyncio.Event()
         # The send time is only written and read with saved-message delivery on.
         drain_label_keys = (STARTUP_LABEL,)
-        if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+        if label_keys is not None and _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
             drain_label_keys = (STARTUP_LABEL, SENT_AT_LABEL)
         task = asyncio.create_task(
             self._drain(
@@ -2242,6 +2251,35 @@ class ManagedStartupInputs:
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
             drain[1].set()
 
+    async def change_failed_input(
+        self, app: Any, session_id: str, pending_id: str, *, resend: bool
+    ) -> bool:
+        """Requeue or discard one input only while it is still undelivered."""
+        delivery_enabled = self.conversations.saved_message_delivery_enabled
+        saved_delivery = resend and delivery_enabled is not None and delivery_enabled()
+        key = await asyncio.to_thread(self.conversations.failed_input_key, session_id, pending_id)
+        changed = key is not None and await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            key[0],
+            created_at=key[1],
+            expected="failed",
+            status="in_progress" if resend else None,
+            move_to_end=resend,
+            saved_delivery=saved_delivery,
+        )
+        if changed:
+            event = SessionInputsChangedEvent(
+                type="session.inputs.changed", conversation_id=session_id
+            )
+            session_stream.publish(session_id, event.model_dump())
+        if resend and (
+            changed
+            or (saved_delivery and await self.has_undelivered(session_id, saved_delivery=True))
+        ):
+            await self.deliver_pending(app, session_id)
+        return changed
+
     async def retry(self, session_id: str) -> PendingInputRetryResult:
         delivery_enabled = self.conversations.saved_message_delivery_enabled
         if delivery_enabled is not None and delivery_enabled():
@@ -2251,7 +2289,8 @@ class ManagedStartupInputs:
                 )
             )
             return PendingInputRetryResult(
-                changed=changed, waiting=changed or await self.has_undelivered(session_id)
+                changed=changed,
+                waiting=changed or await self.has_undelivered(session_id, saved_delivery=True),
             )
         changed = False
         waiting = False

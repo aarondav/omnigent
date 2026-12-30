@@ -800,6 +800,12 @@ export interface SessionMcpStartupEvent {
   servers: Record<string, McpServerStartup>;
 }
 
+/** An editor changed the session's undelivered messages. */
+export interface SessionInputsChangedEvent {
+  type: "session_inputs_changed";
+  conversationId: string;
+}
+
 /**
  * `session.input.consumed` — a queued input item was persisted into
  * conversation history. Used to backfill optimistic user-bubble
@@ -1104,6 +1110,7 @@ export type StreamEvent =
   | SessionTerminalPendingEvent
   | SessionSandboxStatusEvent
   | SessionMcpStartupEvent
+  | SessionInputsChangedEvent
   | SessionInputConsumedEvent
   | SessionInterruptedEvent
   | SessionCreatedEvent

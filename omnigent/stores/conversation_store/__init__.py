@@ -1036,6 +1036,10 @@ class ConversationStore(ABC):
         """Read waiting inputs and recent failures with bounded transcript neighbors."""
         raise NotImplementedError
 
+    def failed_input_key(self, conversation_id: str, pending_id: str) -> tuple[str, int] | None:
+        """Return the failed input's item id and creation time, if it is still pending."""
+        raise NotImplementedError
+
     def retry_pending_inputs(
         self, conversation_id: str, *, saved_delivery: bool | None = None
     ) -> int:
@@ -1055,6 +1059,8 @@ class ConversationStore(ABC):
         expired_since: int | None = None,
         created_at: int | None = None,
         label_change: LabelChange | None = None,
+        move_to_end: bool = False,
+        saved_delivery: bool | None = None,
     ) -> bool:
         """
         Compare-and-set delivery state; None discards a canceled, unsent input.
@@ -1066,7 +1072,9 @@ class ConversationStore(ABC):
         expiry ledger in the same write, so a failed count leaves the input in place.
         Pass the input's ``created_at`` when the caller already loaded it, so the
         write can address the row by its full primary key; omitting it gives the
-        same result.
+        same result. Set ``move_to_end`` for an individual resend to queue it
+        behind inputs already waiting. Pass the caller's saved_delivery gate
+        for this resend, or leave it unset to read the live gate.
         """
         raise NotImplementedError
 

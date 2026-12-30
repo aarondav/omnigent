@@ -2343,6 +2343,12 @@ class CreatedSessionResponse(BaseModel):
     agent_name: str
 
 
+class FailedInputActionResponse(BaseModel):
+    """Whether the requested undelivered message changed state."""
+
+    changed: bool
+
+
 class SessionLabelsResponse(BaseModel):
     """
     Lightweight response body for ``GET /v1/sessions/{id}/labels``.
@@ -5274,6 +5280,13 @@ class SessionModelOptionsEvent(_SSEEventBase):
     conversation_id: str
 
 
+class SessionInputsChangedEvent(_SSEEventBase):
+    """Refresh the saved input list after an editor resends or dismisses a message."""
+
+    type: Literal["session.inputs.changed"]
+    conversation_id: str
+
+
 class SessionInputConsumedPayload(BaseModel):
     """
     Inner payload of a :class:`SessionInputConsumedEvent`.
@@ -6557,6 +6570,7 @@ ServerStreamEvent = Annotated[
     | SessionSandboxStatusEvent
     | SessionMcpStartupEvent
     | SessionModelOptionsEvent
+    | SessionInputsChangedEvent
     | SessionInputConsumedEvent
     | SessionInterruptedEvent
     | SessionCreatedEvent

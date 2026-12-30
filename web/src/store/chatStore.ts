@@ -6846,6 +6846,16 @@ async function refreshSessionBinding(id: string): Promise<void> {
 let startupReadCount = 0;
 const startupReads = new Map<string, number>();
 
+function replayPendingInput(input: PendingInput): PendingUserMessage {
+  return {
+    tempId: input.pendingId,
+    content: input.content,
+    replayed: true,
+    ...(input.createdBy !== undefined ? { author: input.createdBy } : {}),
+    ...(input.origin !== undefined ? { origin: input.origin } : {}),
+  };
+}
+
 /**
  * Re-read a session's undelivered startup messages after its launch failed or
  * one of them was delivered, so they show (or stop showing) as undelivered.
@@ -6858,7 +6868,7 @@ const startupReads = new Map<string, number>();
  *
  * @param id - Conversation/session id to re-read.
  */
-async function refreshFailedInputs(id: string): Promise<void> {
+export async function refreshFailedInputs(id: string): Promise<void> {
   startupReadCount += 1;
   const read = startupReadCount;
   startupReads.set(id, read);
@@ -6875,11 +6885,20 @@ async function refreshFailedInputs(id: string): Promise<void> {
   queryClient?.setQueryData(["session", id], fresh);
   setterFor(id)((s) => {
     const startup = startupInputsPatch(fresh);
+    const pending = withoutFailedInputs(s.pendingUserMessages, startup.failedInputs);
+    // Replay only messages that moved from failed to waiting in this snapshot.
+    const resent = (fresh.pendingInputs ?? []).filter(
+      (input) =>
+        s.failedInputs.some((failed) => failed.pendingId === input.pendingId) &&
+        !pending.some((message) => (message.pendingId ?? message.tempId) === input.pendingId),
+    );
     // Only the startup fields: live events stay newer than this read for the
     // rest, e.g. a "failed" launch stage a replica without the launch doesn't know.
     return {
       ...startup,
-      pendingUserMessages: withoutFailedInputs(s.pendingUserMessages, startup.failedInputs),
+      pendingUserMessages: resent.length
+        ? [...pending, ...resent.map(replayPendingInput)]
+        : pending,
     };
   });
 }
@@ -7191,18 +7210,11 @@ async function bindStream(
       // ``pending_inputs`` twin: the server entry carries the durable
       // pending id, so the eventual consumed event clears it precisely —
       // keeping both would double-render and strand one of them.
-      const toPending = (p: PendingInput): PendingUserMessage => ({
-        tempId: p.pendingId,
-        content: p.content,
-        replayed: true,
-        ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
-        ...(p.origin !== undefined ? { origin: p.origin } : {}),
-      });
       let candidatePending: PendingUserMessage[];
       if (!hydratePending) {
         candidatePending = state.pendingUserMessages;
       } else {
-        const serverPending = (session.pendingInputs ?? []).map(toPending);
+        const serverPending = (session.pendingInputs ?? []).map(replayPendingInput);
         // One-to-one consumption so two identical queued sends still match
         // pairwise. Content (not text) equality so image-only messages
         // correlate too.
@@ -11509,6 +11521,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // without a fresh transition, would strand the queue forever.
       return;
     }
+    case "session_inputs_changed":
+      void refreshFailedInputs(event.conversationId);
+      return;
     case "session_input_consumed": {
       applyToConversation({ startupPending: false });
       // A native Stop's receipt places its message in the transcript.

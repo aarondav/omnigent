@@ -36,6 +36,7 @@ from omnigent.server.agent_session_scope import (
     visible_sessions,
 )
 from omnigent.server.auth import (
+    LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
@@ -43,7 +44,11 @@ from omnigent.server.auth import (
 )
 from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
-from omnigent.server.routes._auth_helpers import SessionAccess, require_access_and_level_sync
+from omnigent.server.routes._auth_helpers import (
+    SessionAccess,
+    require_access,
+    require_access_and_level_sync,
+)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -72,11 +77,13 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     AgentCostList,
     ChildSessionList,
+    FailedInputActionResponse,
     PaginatedList,
     SessionItemList,
     SideChatList,
     SideChatSummary,
 )
+from omnigent.server.startup_inputs import ManagedStartupInputs, session_inputs
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
@@ -582,6 +589,38 @@ def register_items_routes(
             first_id=window[0].id if window else None,
             last_id=window[-1].id if window else None,
             has_more=start + limit < len(ordered),
+        )
+
+    async def _startup_inputs_for(request: Request, session_id: str) -> ManagedStartupInputs:
+        user_id = _get_user_id(request, auth_provider)
+        await require_access(user_id, session_id, LEVEL_EDIT, permission_store, conversation_store)
+        startup = session_inputs(request.app)
+        if startup is None:
+            raise _session_not_found()
+        return startup
+
+    @router.post("/sessions/{session_id}/failed-inputs/{pending_id}/retry")
+    async def retry_failed_input(
+        request: Request, session_id: str, pending_id: str
+    ) -> FailedInputActionResponse:
+        """Queue one undelivered input behind anything still waiting."""
+        startup = await _startup_inputs_for(request, session_id)
+        return FailedInputActionResponse(
+            changed=await startup.change_failed_input(
+                request.app, session_id, pending_id, resend=True
+            )
+        )
+
+    @router.delete("/sessions/{session_id}/failed-inputs/{pending_id}")
+    async def dismiss_failed_input(
+        request: Request, session_id: str, pending_id: str
+    ) -> FailedInputActionResponse:
+        """Discard one undelivered input without sending it."""
+        startup = await _startup_inputs_for(request, session_id)
+        return FailedInputActionResponse(
+            changed=await startup.change_failed_input(
+                request.app, session_id, pending_id, resend=False
+            )
         )
 
     # ── GET /sessions/{session_id}/side_chats ────────────────────
