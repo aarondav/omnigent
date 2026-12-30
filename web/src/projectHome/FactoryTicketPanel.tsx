@@ -38,6 +38,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { SelectionPopup } from "@/components/chat/SelectionPopup";
+import { appendReplyQuote, serializeReplyDraft } from "@/lib/replyDraft";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
@@ -367,6 +369,25 @@ function FactoryTicketPanelBody({
     else if (ticketQuery.isSuccess) onAvailabilityChange?.(true);
   }, [accessLost, unavailable, ticketQuery.isSuccess, onAvailabilityChange]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
+  const activityContainer = useRef<HTMLDivElement>(null);
+  const [, setCommentText] = useFactoryDraft(projectId, ticketId, "comment");
+  const isMobile = useIsMobileViewport();
+  const activityReplyPending = useRef(false);
+  useLayoutEffect(() => {
+    if (!activityReplyPending.current) return;
+    activityReplyPending.current = false;
+    const input = commentBox.current;
+    if (!input) return;
+    // The popup clears the DOM selection before the new draft takes focus.
+    input.setSelectionRange(input.value.length, input.value.length);
+    if (!isMobile) input.focus({ preventScroll: true });
+  });
+  function replyToActivity(text: string) {
+    activityReplyPending.current = true;
+    setCommentText(
+      (current) => serializeReplyDraft(appendReplyQuote({ text: current }, text)) + "\n",
+    );
+  }
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   const ask = ticket?.ask;
   const loadedAskText =
@@ -798,16 +819,21 @@ function FactoryTicketPanelBody({
             <WriteError error={changeStage.error} />
           )}
           {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
-          <TicketActivity
-            projectId={projectId}
-            ticketId={ticketId}
-            openedAt={opening.at}
-            lastPosition={ticket.last_position}
-            paused={activityPaused}
-            viewerId={viewerId}
-            fileSessionId={leadSessionId}
-            scrollRequest={scrollRequest}
-          />
+          <div ref={activityContainer}>
+            <TicketActivity
+              projectId={projectId}
+              ticketId={ticketId}
+              openedAt={opening.at}
+              lastPosition={ticket.last_position}
+              paused={activityPaused}
+              viewerId={viewerId}
+              fileSessionId={leadSessionId}
+              scrollRequest={scrollRequest}
+            />
+            {canEdit && (
+              <SelectionPopup containerRef={activityContainer} onReply={replyToActivity} />
+            )}
+          </div>
         </div>
       )}
     </FactoryTicketLayout>

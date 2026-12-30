@@ -101,7 +101,7 @@ import {
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { initChatStore, useChatStore, type ChatState } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
-import { dropFactoryDrafts } from "./factoryTicketDrafts";
+import { dropFactoryDrafts, useFactoryDraft } from "./factoryTicketDrafts";
 import {
   ProjectHomeHeaderActions,
   ProjectHomeTitle,
@@ -16460,3 +16460,96 @@ it.each([false, true])(
     client.clear();
   },
 );
+
+describe("activity selection replies", () => {
+  afterEach(() => window.getSelection()?.removeAllRanges());
+
+  function selectText(element: HTMLElement) {
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    range.getBoundingClientRect = () => new DOMRect(30, 200, 180, 20);
+    selection.addRange(range);
+    fireEvent(document, new Event("selectionchange"));
+  }
+
+  it.each([
+    { name: "empty", initial: "", phone: false },
+    { name: "existing", initial: "My draft", phone: false },
+    {
+      name: "media",
+      initial: `My draft\n\n![diagram.png](/v1/projects/${PROJECT_ID}/files/${"a".repeat(32)}/content)`,
+      phone: false,
+    },
+    { name: "phone", initial: "", phone: true },
+  ])("appends a reply to the $name draft and retains it on reopen", async ({ initial, phone }) => {
+    viewport.phone = phone;
+    mockProjectFolderMenu();
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    const draft = await within(panel).findByRole<HTMLTextAreaElement>("textbox", {
+      name: "Comment",
+    });
+    const stored = renderHook(() => useFactoryDraft(PROJECT_ID, TICKET_ID, "comment"));
+    act(() => stored.result.current[1](initial));
+    selectText(await within(panel).findByText("Seen on staging too."));
+    expect(screen.queryByRole("button", { name: "Ask in side chat" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    const expected = `${initial ? initial + "\n\n" : ""}> Seen on staging too.\n`;
+    expect(stored.result.current[0]).toBe(expected);
+    if (phone) expect(draft).not.toHaveFocus();
+    else expect(draft).toHaveFocus();
+    expect(draft.selectionStart).toBe(draft.value.length);
+    expect(draft.selectionEnd).toBe(draft.value.length);
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    fireEvent.click(
+      phone
+        ? within(panel).getByRole("link", { name: "Back to board" })
+        : within(panel).getByRole("button", { name: "Close ticket" }),
+    );
+    fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
+    await screen.findByTestId("factory-ticket-panel");
+    expect(stored.result.current[0]).toBe(expected);
+    expect(await screen.findByRole("textbox", { name: "Comment" })).toHaveValue(draft.value);
+  });
+
+  it("ignores selections in the description", async () => {
+    serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    selectText(within(panel).getByText("It loops after sign-in."));
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+  });
+
+  it("offers no reply when the viewer cannot comment", async () => {
+    serve({ owned: false, level: LEVEL_READ });
+    renderHome(true);
+    const panel = await openTicketCard();
+    selectText(await within(panel).findByText("Seen on staging too."));
+    expect(within(panel).queryByRole("textbox", { name: "Comment" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+  });
+
+  it("preserves an oversized quote and asks for a shorter comment before posting", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const draft = await within(panel).findByRole("textbox", { name: "Comment" });
+    fireEvent.change(draft, { target: { value: "x".repeat(1990) } });
+    selectText(await within(panel).findByText("Seen on staging too."));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    expect(draft).toHaveValue("x".repeat(1990) + "\n\n> Seen on staging too.\n");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Shorten the comment to 2000 characters before posting.",
+    );
+    expect(within(panel).getByRole("button", { name: "Comment" })).toBeDisabled();
+    fireEvent.submit(draft.closest("form")!);
+    expect(
+      recorded.filter(({ method, path }) => method === "POST" && path.endsWith("/comments")),
+    ).toEqual([]);
+  });
+});
