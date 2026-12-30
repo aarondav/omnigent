@@ -50,6 +50,7 @@ import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
+import type * as ActivityModule from "./FactoryTicketActivity";
 import type * as SessionPanelModule from "./ProjectSessionPanel";
 import {
   factoryKeys,
@@ -119,6 +120,23 @@ const identity = vi.hoisted(() => ({
 const boardProfiler = vi.hoisted(() => ({
   onRender: undefined as ProfilerOnRenderCallback | undefined,
 }));
+const activityProfiler = vi.hoisted(() => ({
+  onRender: undefined as ProfilerOnRenderCallback | undefined,
+}));
+vi.mock("./FactoryTicketActivity", async (importOriginal) => {
+  const actual = await importOriginal<typeof ActivityModule>();
+  return {
+    ...actual,
+    FactoryTicketActivity: (props: ComponentProps<typeof actual.FactoryTicketActivity>) =>
+      activityProfiler.onRender ? (
+        <Profiler id="activity" onRender={activityProfiler.onRender}>
+          <actual.FactoryTicketActivity {...props} />
+        </Profiler>
+      ) : (
+        <actual.FactoryTicketActivity {...props} />
+      ),
+  };
+});
 // The real lane subtree excludes the toolbar's raw search input subscription.
 vi.mock("@dnd-kit/core", async (importOriginal) => {
   const actual = await importOriginal<typeof DndCoreModule>();
@@ -733,6 +751,7 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   boardProfiler.onRender = undefined;
+  activityProfiler.onRender = undefined;
   viewport.phone = false;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -16463,6 +16482,26 @@ it.each([false, true])(
 
 describe("activity selection replies", () => {
   afterEach(() => window.getSelection()?.removeAllRanges());
+
+  it("keeps comment typing outside activity rendering", async () => {
+    const commits = vi.fn();
+    activityProfiler.onRender = commits;
+    serve({ owned: true, level: LEVEL_EDIT });
+    const client = renderHome(true);
+    const panel = await openTicketCard();
+    await within(panel).findByText("Seen on staging too.");
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    vi.useFakeTimers();
+    const draft = within(panel).getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
+    expect(commits).toHaveBeenCalled();
+    const before = commits.mock.calls.length;
+    for (const character of "My reply") {
+      fireEvent.change(draft, { target: { value: draft.value + character } });
+    }
+    expect(draft).toHaveValue("My reply");
+    expect(commits.mock.calls.length).toBe(before);
+    client.clear();
+  });
 
   function selectText(element: HTMLElement) {
     const selection = window.getSelection()!;

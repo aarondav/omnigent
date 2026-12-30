@@ -6,6 +6,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
@@ -370,24 +371,7 @@ function FactoryTicketPanelBody({
   }, [accessLost, unavailable, ticketQuery.isSuccess, onAvailabilityChange]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const activityContainer = useRef<HTMLDivElement>(null);
-  const [, setCommentText] = useFactoryDraft(projectId, ticketId, "comment");
-  const isMobile = useIsMobileViewport();
-  const activityReplyPending = useRef(false);
-  useLayoutEffect(() => {
-    if (!activityReplyPending.current) return;
-    activityReplyPending.current = false;
-    const input = commentBox.current;
-    if (!input) return;
-    // The popup clears the DOM selection before the new draft takes focus.
-    input.setSelectionRange(input.value.length, input.value.length);
-    if (!isMobile) input.focus({ preventScroll: true });
-  });
-  function replyToActivity(text: string) {
-    activityReplyPending.current = true;
-    setCommentText(
-      (current) => serializeReplyDraft(appendReplyQuote({ text: current }, text)) + "\n",
-    );
-  }
+  const commentReply = useRef<TicketCommentHandle>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   const ask = ticket?.ask;
   const loadedAskText =
@@ -750,6 +734,7 @@ function FactoryTicketPanelBody({
             canEdit={canEdit}
             roles={identities.data?.data ?? NO_ROLES}
             commentBox={commentBox}
+            replyHandle={commentReply}
           />
         )
       }
@@ -831,7 +816,10 @@ function FactoryTicketPanelBody({
               scrollRequest={scrollRequest}
             />
             {canEdit && (
-              <SelectionPopup containerRef={activityContainer} onReply={replyToActivity} />
+              <SelectionPopup
+                containerRef={activityContainer}
+                onReply={(text) => commentReply.current?.quote(text)}
+              />
             )}
           </div>
         </div>
@@ -1201,21 +1189,50 @@ function TicketActivity({
   );
 }
 
+interface TicketCommentHandle {
+  quote: (text: string) => void;
+}
+
 function TicketComment({
   projectId,
   ticketId,
   canEdit,
   roles,
   commentBox,
+  replyHandle,
 }: {
   projectId: string;
   ticketId: string;
   canEdit: boolean;
   roles: readonly ProjectIdentity[];
   commentBox: RefObject<HTMLTextAreaElement | null>;
+  replyHandle: RefObject<TicketCommentHandle | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
   const isMobile = useIsMobileViewport();
+  const replyPending = useRef(false);
+  useImperativeHandle(
+    replyHandle,
+    () => ({
+      quote(selectedText) {
+        replyPending.current = true;
+        setText(
+          (current) =>
+            serializeReplyDraft(appendReplyQuote({ text: current }, selectedText)) + "\n",
+        );
+      },
+    }),
+    [setText],
+  );
+  useLayoutEffect(() => {
+    if (!replyPending.current) return;
+    replyPending.current = false;
+    const input = commentBox.current;
+    if (!input) return;
+    // The popup clears the DOM selection before the new draft takes focus.
+    input.setSelectionRange(input.value.length, input.value.length);
+    if (!isMobile) input.focus({ preventScroll: true });
+  });
   const media = useFactoryTicketMedia(projectId, ticketId, "comment", setText);
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
