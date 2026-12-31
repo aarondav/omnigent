@@ -581,6 +581,7 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
                 list_server_agents=False,
             ).resolve(body)
 
+        # The transaction chooses the host; launch admission covers the derived placement.
         identity, saved = await asyncio.to_thread(
             factory.identities.update_placement,
             caller.project.id,

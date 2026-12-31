@@ -42,6 +42,7 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.stage_edits import StageEdit, set_stages
@@ -65,6 +66,7 @@ from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
@@ -343,6 +345,10 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
         Turning it on creates the project's Lead. Turning it off keeps the data.
         """
+        if body.enabled:
+            host_id = caller.project.config.get("host_id")
+            if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+                await check_request_host(request, host_id)
         factory = factory_for(request, caller.project.user_id)
         had_lead = body.enabled and await asyncio.to_thread(
             factory.settings.lead_exists, caller.project.id
