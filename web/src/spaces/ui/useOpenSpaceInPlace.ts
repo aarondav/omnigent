@@ -1,4 +1,4 @@
-import { type MouseEvent, useCallback } from "react";
+import { useCallback } from "react";
 
 import { useLocation, useNavigate, useRebasePath } from "@/lib/routing";
 import type { Space } from "@/spaces/api/spaceApi";
@@ -17,17 +17,7 @@ export function onSpaceOpenStart(listener: () => void): () => void {
   return () => startListeners.delete(listener);
 }
 
-/** Whether a click should open in place rather than in a new tab. */
-export function isPlainSpaceClick(event: MouseEvent<HTMLElement>): boolean {
-  return (
-    !event.defaultPrevented &&
-    event.button === 0 &&
-    !event.metaKey &&
-    !event.ctrlKey &&
-    !event.shiftKey &&
-    !event.altKey
-  );
-}
+export { isPlainPrimaryClick as isPlainSpaceClick } from "@/lib/isPlainPrimaryClick";
 
 /** Moves to the space's loading page before resolving its session. */
 export function useOpenSpaceInPlace(): { open: (space: Space | string) => void } {
