@@ -221,3 +221,28 @@ def test_role_coordination_checks_bounded_creation_provenance(
         assert refused.value.code == ErrorCode.FORBIDDEN
     reads = [call.args[0] for call in conversations.get_conversation.call_args_list]
     assert len(reads) == len(set(reads)) <= runtime_module._ROLE_LINEAGE_MAX
+
+
+# Subagents keep their parent's approval setting without changing existing role choices.
+@pytest.mark.parametrize("harness", ["claude-native", "acp"])
+@pytest.mark.parametrize("declares_null", [False, True], ids=["absent", "null"])
+def test_subagents_keep_their_parents_approval_setting_without_changing_role_choices(
+    harness: str, declares_null: bool
+) -> None:
+    """Guard existing role choices while subagents keep their parent's approval setting."""
+    from omnigent.spec.parser import _parse_executor
+
+    config: dict[str, object] = {"harness": harness}
+    if declares_null:
+        config["permission_mode"] = None
+    spec = AgentSpec(
+        spec_version=1, name="approval-child", executor=_parse_executor({"config": config})
+    )
+    before = dict(spec.executor.config)
+    if declares_null:
+        with pytest.raises(OmnigentError):
+            role_spec_launch_args(spec, {}, None, "This role's child")
+    else:
+        expected = ["--permission-mode", "default"] if harness == "claude-native" else None
+        assert role_spec_launch_args(spec, {}, None, "This role's child") == expected
+    assert spec.executor.config == before

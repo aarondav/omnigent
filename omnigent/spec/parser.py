@@ -42,6 +42,7 @@ from omnigent.inner.datamodel import (
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
 from omnigent.inner.sandbox import containment_prefix, has_unresolved_symlink
 from omnigent.inner.tcp_egress_policy import parse_allowed_cidrs
+from omnigent.native.permission_modes import SPEC_PERMISSION_MODE_KEYS
 from omnigent.policy_label_guard import reject_policy_label_writes
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
@@ -925,7 +926,13 @@ def _parse_executor(
     config: dict[str, object] = {}
     if isinstance(raw_config, dict):
         config = {
-            str(k): (v if k in _STRUCTURED_EXECUTOR_CONFIG_KEYS else str(v))
+            # Null approval keys let subagents keep their parent's approval setting.
+            str(k): (
+                v
+                if k in _STRUCTURED_EXECUTOR_CONFIG_KEYS
+                or (k in SPEC_PERMISSION_MODE_KEYS and v is None)
+                else str(v)
+            )
             for k, v in raw_config.items()
         }
     # Top-level ``executor.profile`` populates the concrete

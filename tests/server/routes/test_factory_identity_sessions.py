@@ -7467,7 +7467,16 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     assert created.status_code == 201, created.text
     child = store.get_conversation(created.json()["session_id" if path == "bundle" else "id"])
     assert child is not None
-    if mode == "approve-for-me":
+    # Ordinary subagents keep their parent's approval setting before role defaults.
+    if mode in ("plan", "read-only"):
+        assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["plan"]
+    elif mode == "default":
+        assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["default"]
+    elif mode == "claude-auto":
+        assert (
+            child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["approve-for-me"]
+        )
+    elif mode == "approve-for-me":
         assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness][mode]
     elif mode is None or mode in ("role-auto", "auto"):
         # A matching bound spec is sufficient without a presentation label.
@@ -7624,14 +7633,14 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
     ("scenario", "expected"),
     [
         ("claude-bundle", "auto"),
-        ("auto", "ask-for-approval"),
+        ("auto", "approve-for-me"),
         ("approve-for-me", "approve-for-me"),
         ("named-approve-for-me", "approve-for-me"),
         ("custom-codex-to-claude", "auto"),
-        ("plan", "ask-for-approval"),
+        ("plan", "read-only"),
         ("role-plan", "ask-for-approval"),
-        ("owner-off", None),
-        ("project-off", None),
+        ("owner-off", "read-only"),
+        ("project-off", "read-only"),
         ("collaborator", "approve-for-me"),
         ("direct-grant", "approve-for-me"),
         ("direct-grant-owner-off", None),

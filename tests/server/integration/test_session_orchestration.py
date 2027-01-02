@@ -3434,9 +3434,11 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
         mode = "default"
     if harness == "pi-native":
         mode = "ask"
+    if state == "read-only":
+        mode = "plan"
     assert worker.terminal_launch_args == (
         None
-        if state in ("project-off", "read-only", "cross-harness")
+        if state in ("project-off", "cross-harness")
         else PERMISSION_LAUNCH_ARGS[harness][mode]
     )
     lead_reads = [
@@ -3816,11 +3818,16 @@ def _set_native_parent(db_uri, session_id, parent) -> None:
             "codex-native",
             {},
             {"permission_mode": "default"},
-            None,
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
             id="request-over-parent",
         ),
         pytest.param(
-            _CLAUDE_AUTO_PARENT, "codex-native", {"yolo": False}, {}, None, id="spec-over-parent"
+            _CLAUDE_AUTO_PARENT,
+            "codex-native",
+            {"yolo": False},
+            {},
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
+            id="spec-over-parent",
         ),
     ],
 )
@@ -3968,14 +3975,14 @@ async def test_custom_native_parent_passes_on_its_mode(
             ["--permission-mode", "plan"],
             id="spec-over-parent",
         ),
-        # A bundled Codex or Cursor child keeps its headless default over the parent's mode.
+        # Uploaded subagents keep their parent's approval setting before headless defaults.
         pytest.param(
             "codex-native",
             {},
-            ["--dangerously-bypass-approvals-and-sandbox"],
-            id="codex-headless-default",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="codex-parent-mode",
         ),
-        pytest.param("cursor-native", {}, ["--yolo"], id="cursor-headless-default"),
+        pytest.param("cursor-native", {}, ["--auto-review"], id="cursor-parent-mode"),
     ],
 )
 async def test_uploaded_child_starts_in_its_parents_permission_mode(
@@ -4021,7 +4028,7 @@ async def test_added_agent_and_independent_worker_inheritance(
     async def launch(**kwargs):
         pass
 
-    # An independent worker on another harness than its creator keeps its agent's default.
+    # Independent subagents keep their parent's approval setting across harnesses.
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     result = json.loads(
         await execute_tool(
@@ -4033,7 +4040,7 @@ async def test_added_agent_and_independent_worker_inheritance(
     )
     worker = store.get_conversation(result["conversation_id"])
     assert worker.parent_conversation_id is None
-    assert worker.terminal_launch_args is None
+    assert worker.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
 
 
 @pytest.mark.parametrize(
@@ -6114,3 +6121,202 @@ async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers
     child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
     assert child.terminal_launch_args == ["--permission-mode", "auto"]
     assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "auto"
+
+
+# Subagents keep their parent's approval setting across launch forms and explicit choices.
+@pytest.mark.parametrize(
+    ("path", "parent_mode", "child_harness", "config", "requested", "person", "expected"),
+    [
+        ("named", "auto", "claude-native", {}, None, False, "auto"),
+        ("named", "default", "claude-native", {}, None, False, "default"),
+        ("json", "plan", "codex-native", {}, "approve-for-me", False, "read-only"),
+        ("json", "auto", "codex-native", {"permission_mode": None}, None, False, "approve-for-me"),
+        (
+            "json",
+            "auto",
+            "codex-native",
+            {"permission_mode": "default"},
+            None,
+            False,
+            "ask-for-approval",
+        ),
+        ("json", "auto", "codex-native", {"yolo": False}, None, False, "ask-for-approval"),
+        (
+            "json",
+            "auto",
+            "codex-native",
+            {"permission_mode": "None"},
+            None,
+            False,
+            "ask-for-approval",
+        ),
+        ("json", "default", "codex-native", {}, "approve-for-me", False, "ask-for-approval"),
+        ("json", "default", "claude-native", {"permission_mode": "auto"}, None, False, "default"),
+        ("json", "acceptEdits", "claude-native", {}, "auto", False, "acceptEdits"),
+        ("json", "auto", "claude-native", {"permission_mode": "acceptEdits"}, None, False, "auto"),
+        ("json", "default", "claude-native", {}, "auto", True, "auto"),
+        ("multipart", "auto", "codex-native", {}, None, False, "approve-for-me"),
+        (
+            "multipart",
+            "default",
+            "codex-native",
+            {"permission_mode": "approve-for-me"},
+            None,
+            False,
+            "ask-for-approval",
+        ),
+        ("json", "auto", "codex-native", {}, "full-access", False, None),
+    ],
+    ids=[
+        "named",
+        "named-manual",
+        "read-only-parent",
+        "null-spec",
+        "default-spec",
+        "false-spec",
+        "non-null-string-spec",
+        "manual-clamp",
+        "spec-clamp",
+        "edit-parent",
+        "automatic-parent",
+        "person-choice",
+        "uploaded",
+        "uploaded-clamp",
+        "skip-request",
+    ],
+)
+async def test_subagents_keep_their_parents_approval_setting(
+    auth_client,
+    peers,
+    db_uri,
+    path,
+    parent_mode,
+    child_harness,
+    config,
+    requested,
+    person,
+    expected,
+):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    source, _, _ = peers
+    _set_native_parent(
+        db_uri,
+        source["id"],
+        (
+            "claude-native",
+            {"omnigent.claude_native.permission_mode": parent_mode},
+            ["--permission-mode", parent_mode],
+        ),
+    )
+    if person:
+        auth_client.headers.pop(RUNNER_TUNNEL_TOKEN_HEADER)
+    child_config = {"harness": child_harness, **config}
+    if path == "multipart":
+        bundle = build_agent_bundle("approval-child", executor={"config": child_config})
+        response = await post_session_bundle(
+            auth_client.post,
+            "/v1/sessions",
+            bundle,
+            metadata={"parent_session_id": source["id"]},
+        )
+    else:
+        sub_agents = (
+            [{"name": "helper", "executor": {"config": child_config}}] if path == "named" else None
+        )
+        worker = await _upload_native_worker(auth_client, sub_agents=sub_agents, **child_config)
+        fields = {"agent_id": worker, "parent_session_id": source["id"]}
+        if path == "named":
+            fields["sub_agent_name"] = "helper"
+        if requested is not None:
+            fields["permission_mode"] = requested
+        response = await auth_client.post("/v1/sessions", json=fields)
+    if expected is None:
+        assert response.status_code == 400, response.text
+        return
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(
+        payload.get("id") or payload["session_id"]
+    )
+    assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness][expected]
+
+
+# Independent subagents keep their parent's approval setting in either harness vocabulary.
+@pytest.mark.parametrize(
+    ("creator_harness", "creator_mode", "child_harness", "expected"),
+    [
+        ("claude-native", "auto", "codex-native", "approve-for-me"),
+        ("codex-native", "approve-for-me", "claude-native", "auto"),
+        ("codex-native", "full-access", "claude-native", None),
+    ],
+    ids=["claude-parent", "codex-parent", "skip-parent-unchanged"],
+)
+async def test_independent_subagents_keep_their_parents_approval_setting(
+    creator_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    creator_harness,
+    creator_mode,
+    child_harness,
+    expected,
+):
+    creator = await _codex_creator(
+        creator_client,
+        auth_app,
+        db_uri,
+        monkeypatch,
+        "full-access" if creator_mode == "full-access" else "approve-for-me",
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(creator["session_id"], harness_override=creator_harness)
+    if creator_harness == "claude-native":
+        _set_native_parent(db_uri, creator["session_id"], _CLAUDE_AUTO_PARENT)
+    worker = await _upload_native_worker(creator_client, harness=child_harness)
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": worker, "placement": "same_host"}),
+            server_client=creator_client,
+            conversation_id=creator["session_id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    child = store.get_conversation(result["conversation_id"])
+    assert child.parent_conversation_id is None
+    assert child.terminal_launch_args == (
+        PERMISSION_LAUNCH_ARGS[child_harness][expected] if expected else None
+    )
+
+
+# An unreadable spec cannot guess a subagent's parent's approval setting.
+async def test_unreadable_subagent_spec_keeps_its_parents_approval_setting_uninherited(
+    creator_client, auth_app, db_uri, monkeypatch
+):
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    uploaded = await post_session_bundle(
+        creator_client.post,
+        "/v1/sessions",
+        build_agent_bundle(
+            CLAUDE_NATIVE_AGENT_NAME, executor={"config": {"harness": "claude-native"}}
+        ),
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    worker = uploaded.json()["agent_id"]
+    from omnigent.runtime import get_agent_cache
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    get_agent_cache().evict(worker)
+    SqlAlchemyAgentStore(db_uri).update(worker, "missing-bundle")
+    fields = {"agent_id": worker}
+    fields["parent_session_id"] = creator["session_id"]
+    response = await creator_client.post("/v1/sessions", json=fields)
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args is None

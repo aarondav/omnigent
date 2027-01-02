@@ -484,7 +484,12 @@ def test_sub_agent_inherits_a_genie_parents_permission_mode(
         root_conversation_id="parent",
         terminal_launch_args=parent_launch_args,
     )
-    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+    assert (
+        _inherited_parent_permission_launch_args(
+            parent, child_harness, _spec_with_config({"harness": child_harness})
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -648,7 +653,12 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
         labels={WRAPPER_LABEL_KEY: wrapper, **parent_labels},
         terminal_launch_args=parent_launch_args,
     )
-    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+    assert (
+        _inherited_parent_permission_launch_args(
+            parent, child_harness, _spec_with_config({"harness": child_harness})
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

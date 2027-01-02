@@ -103,9 +103,12 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_MODE_CONCEPTS,
     SPEC_PERMISSION_MODE_KEYS,
     created_session_launch_args,
     inherited_permission_mode,
+    manual_review_launch_args,
     without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
@@ -12582,7 +12585,11 @@ def _session_model_and_context_window(
 
 
 def _session_live_permission_mode(
-    conv: Conversation, *, agent: Agent | None = None
+    conv: Conversation,
+    *,
+    agent: Agent | None = None,
+    harness: str | None = None,
+    allow_agent_lookup: bool = True,
 ) -> tuple[str, str] | None:
     """
     The harness and permission mode a Claude Code, Codex or Genie session reports.
@@ -12609,7 +12616,18 @@ def _session_live_permission_mode(
     genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
     if not claude_mode and not codex_mode and genie_mode is None:
         return None
-    native_agent = _native_coding_agent_for_session(conv, agent=agent)
+    native_agent = native_coding_agent_for_wrapper_label(
+        conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+    )
+    if native_agent is None:
+        if harness is not None:
+            native_agent = native_coding_agent_for_harness(harness)
+        elif allow_agent_lookup:
+            native_agent = _native_coding_agent_for_session(conv, agent=agent)
+        else:
+            native_agent = native_coding_agent_for_harness(
+                resolve_session_harness(conv, agents_by_id={agent.id: agent} if agent else {})
+            )
     if native_agent is None:
         # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
         return ("genie", genie_mode) if genie_mode is not None else None
@@ -12620,40 +12638,94 @@ def _session_live_permission_mode(
     return None
 
 
+def _spec_leaves_permission_mode_open(
+    spec: AgentSpec | None, *, null_is_open: bool = True
+) -> bool:
+    """A readable subagent spec leaves its parent's approval setting open at null keys."""
+    return spec is not None and all(
+        spec.executor.config.get(key) is None if null_is_open else key not in spec.executor.config
+        for key in SPEC_PERMISSION_MODE_KEYS
+    )
+
+
 def _inherited_parent_permission_launch_args(
     parent: Conversation | None,
     harness: str | None,
     spec: AgentSpec | None,
     *,
     parent_agent: Agent | None = None,
+    launch_args: list[str] | None = None,
+    permission_mode: str | None = None,
+    agent_created: bool = False,
+    allow_agent_lookup: bool = True,
+    live_mode: tuple[str, str] | None = None,
+    mode_resolved: bool = False,
 ) -> list[str] | None:
-    """
-    Launch args that start a sub-agent in the closest match to its parent's mode.
+    """Keep a subagent's parent's approval setting, bounding agent-selected choices."""
+    from dataclasses import replace
 
-    A child spec that declares its own stance keeps it. A parent mode that skips
-    approval isn't inherited, the same as one the creating agent requests.
+    from omnigent.server.scheduled.harness_settings import session_permission_mode
 
-    :param parent: The child's parent session, or ``None``.
-    :param harness: The child's canonical harness, e.g. ``"codex-native"``.
-    :param spec: The child's own agent spec, when it loaded.
-    :param parent_agent: The parent's already-loaded agent, when available.
-    :returns: The CLI args, or ``None`` to keep the harness default.
-    """
-    if parent is None or harness is None:
-        return None
-    if spec is not None and _spec_harness(spec) == harness:
-        if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
-            return None
-    live = _session_live_permission_mode(parent, agent=parent_agent)
+    if parent is None or harness is None or harness not in PERMISSION_MODE_CONCEPTS:
+        return launch_args
+    open_spec = _spec_leaves_permission_mode_open(spec)
+    inherits = launch_args is None and permission_mode is None and open_spec
+    if spec is None and launch_args is None and permission_mode is None:
+        return launch_args
+    if not inherits and not agent_created:
+        return launch_args
+    live = (
+        live_mode
+        if mode_resolved
+        else _session_live_permission_mode(
+            parent, agent=parent_agent, allow_agent_lookup=allow_agent_lookup
+        )
+    )
     if live is None:
-        return None
+        return launch_args
+    concept = PERMISSION_MODE_CONCEPTS.get(live[0], {}).get(live[1])
+    if concept is None or live[1] in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return launch_args
     mode = inherited_permission_mode(live[0], live[1], harness)
+    if mode is None and live[0] == harness:
+        mode = live[1]
     if mode is None:
-        return None
-    try:
-        return created_session_launch_args(harness, mode)
-    except ValueError:
-        return None
+        matches = [
+            name
+            for name, value in PERMISSION_MODE_CONCEPTS[harness].items()
+            if value == concept and name != "default"
+        ]
+        mode = matches[0] if len(matches) == 1 else None
+    if not inherits:
+        selected = (
+            permission_mode
+            or session_permission_mode(
+                replace(parent, labels={}, terminal_launch_args=launch_args), harness
+            )
+            or "default"
+        )
+        selected_concept = PERMISSION_MODE_CONCEPTS[harness].get(selected)
+        ranks = {"read-only": 0, "deny": 0, "manual": 1, "edit-automatic": 2, "automatic": 2}
+        incomparable = {concept, selected_concept} == {"edit-automatic", "automatic"}
+        if (
+            selected_concept is not None
+            and selected_concept in ranks
+            and concept in ranks
+            and ranks[selected_concept] <= ranks[concept]
+            and not incomparable
+        ):
+            if selected != "default":
+                return launch_args
+            mode = "default"
+    if mode == "default" or mode is None:
+        manual_args = manual_review_launch_args(harness)
+        if manual_args is None or concept in {"read-only", "deny"}:
+            raise OmnigentError(
+                "This harness cannot keep its parent's approval setting",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return manual_args
+    return created_session_launch_args(harness, mode)
 
 
 def _native_subagent_wrapper_labels_from_spec(sub_spec: AgentSpec) -> dict[str, str]:
@@ -15009,6 +15081,7 @@ __all__ = [
     "_signal_terminal_resolved_harness_elicitation",
     "_spec_config_flag_explicitly_disabled",
     "_spec_harness",
+    "_spec_leaves_permission_mode_open",
     "_start_managed_launch_task",
     "_stop_session_host_runner",
     "_stop_session_via_runner",

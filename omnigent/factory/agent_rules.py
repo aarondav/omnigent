@@ -11,6 +11,7 @@ identity's session starts.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, Protocol
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
@@ -18,7 +19,10 @@ from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.ticket_store import parse_id
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.native.permission_modes import (
+    APPROVAL_SKIPPING_PERMISSION_MODES,
+    SPEC_PERMISSION_MODE_KEYS,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.server.auth import canonical_owner
@@ -105,6 +109,23 @@ def usable_by_identities(agent: Agent, project: Project, *, personal: bool = Tru
     return is_owner_agent(agent, project) and agent.project_id in allowed
 
 
+def _role_permission_spec(spec: AgentSpec) -> AgentSpec:
+    """Preserve role choices while subagents keep their parent's approval setting."""
+    config = spec.executor.config
+    if not any(key in config and config[key] is None for key in SPEC_PERMISSION_MODE_KEYS):
+        return spec
+    return replace(
+        spec,
+        executor=replace(
+            spec.executor,
+            config={
+                key: "None" if key in SPEC_PERMISSION_MODE_KEYS and value is None else value
+                for key, value in config.items()
+            },
+        ),
+    )
+
+
 def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None) -> bool:
     """Whether *spec* opts into skipping approval: the launch args session create
     derives from it for an interactive session, or an SDK ``permission_mode``."""
@@ -115,6 +136,7 @@ def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None)
     )
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
+    spec = _role_permission_spec(spec)
     harness = canonicalize_harness(harness_override) or _spec_harness(spec)
     mode = spec.executor.config.get("permission_mode")
     if mode is not None and not isinstance(mode, str):
@@ -177,6 +199,7 @@ def require_spec_keeps_approval(
     """Validate and return the effective role spec, including its selected sub-agent."""
     from omnigent.factory.role_launch import require_role_launch_flags
 
+    spec = _role_permission_spec(spec)
     require_role_launch_flags(spec.executor.config.get("terminal_launch_args"))
     if spec_skips_approval(spec) or (
         sub_agent_name is None
@@ -192,6 +215,7 @@ def require_spec_keeps_approval(
     sub_agent = f"sub-agent {sub_agent_name!r}"
     if sub_spec is None:
         raise _invalid(f"Couldn't find the {sub_agent} of {spec.name!r} to check how it runs")
+    sub_spec = _role_permission_spec(sub_spec)
     require_role_launch_flags(sub_spec.executor.config.get("terminal_launch_args"))
     if spec_skips_approval(sub_spec) or (
         harness_override is not None
@@ -212,7 +236,7 @@ def role_spec_launch_args(
     )
     from omnigent.server.launch_resolver import _spec_harness
 
-    require_spec_keeps_approval(spec, whose)
+    spec = require_spec_keeps_approval(spec, whose)
     require_role_labels(labels)
     require_role_launch_flags(launch_args)
     return role_permission_args(_spec_harness(spec), spec.executor.config.get("permission_mode"))
