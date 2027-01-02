@@ -16525,10 +16525,8 @@ def _child_permission_launch_args(
     from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
     agent_created = request is not None and request_from_agent(request)
-    selected = (
-        launch_args is not None
-        or permission_mode is not None
-        or not _spec_leaves_permission_mode_open(spec)
+    inherits = (
+        launch_args is None and permission_mode is None and _spec_leaves_permission_mode_open(spec)
     )
     args = _inherited_parent_permission_launch_args(
         parent,
@@ -16543,17 +16541,26 @@ def _child_permission_launch_args(
     if not agent_created or parent is None or request is None:
         return args
     creator, readable = _child_permission_creator(request, parent, created_by)
-    if creator is parent or (not readable and not selected):
+    if creator is parent:
         return args
-    return _inherited_parent_permission_launch_args(
-        creator or parent,
-        harness,
-        spec,
-        launch_args=args,
-        agent_created=True,
-        allow_agent_lookup=False,
-        mode_resolved=not readable,
-    )
+    try:
+        return _inherited_parent_permission_launch_args(
+            creator or parent,
+            harness,
+            spec,
+            launch_args=args,
+            agent_created=True,
+            allow_agent_lookup=False,
+            mode_resolved=not readable,
+        )
+    except OmnigentError as exc:
+        if (
+            inherits
+            and exc.code == ErrorCode.INVALID_INPUT
+            and manual_review_launch_args(harness) is None
+        ):
+            return launch_args
+        raise
 
 
 async def _create_session_from_existing_agent(

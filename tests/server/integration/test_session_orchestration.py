@@ -3842,6 +3842,7 @@ def _set_native_parent(db_uri, session_id, parent) -> None:
         ),
     ],
 )
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_sub_agent_starts_in_its_parents_permission_mode(
     auth_client, peers, db_uri, parent, child_harness, spec_config, request_fields, expected
 ):
@@ -3925,9 +3926,11 @@ async def test_named_sub_agent_without_a_pinned_mode_remembers_nothing(auth_clie
 
 
 @pytest.mark.parametrize("same_agent", [False, True], ids=["different-agent", "same-agent"])
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_custom_native_parent_passes_on_its_mode(
     auth_client, peers, db_uri, same_agent, monkeypatch
 ):
+    from omnigent.runner.identity import token_bound_runner_id
     from omnigent.server.routes._sessions import orchestration
     from tests._helpers.session import post_session_bundle
     from tests._helpers.statements import recorded_statements
@@ -3943,6 +3946,9 @@ async def test_custom_native_parent_passes_on_its_mode(
     assert uploaded.status_code == 201, uploaded.text
     parent_id = uploaded.json()["session_id"]
     store = SqlAlchemyConversationStore(db_uri)
+    token = "native-parent-token"
+    store.set_runner_id(parent_id, token_bound_runner_id(token))
+    auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = token
     assert WRAPPER_LABEL_KEY not in store.get_conversation(parent_id).labels
     if same_agent:
         store.set_labels(parent_id, _CODEX_APPROVE_PARENT[1])
@@ -3998,6 +4004,7 @@ async def test_custom_native_parent_passes_on_its_mode(
         pytest.param("cursor-native", {}, ["--auto-review"], id="cursor-parent-mode"),
     ],
 )
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_uploaded_child_starts_in_its_parents_permission_mode(
     auth_client, peers, db_uri, child_harness, spec_config, expected
 ):
@@ -4020,6 +4027,7 @@ async def test_uploaded_child_starts_in_its_parents_permission_mode(
     assert child.terminal_launch_args == expected
 
 
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_added_agent_and_independent_worker_inheritance(
     auth_client, peers, db_uri, monkeypatch
 ):
@@ -6091,6 +6099,7 @@ async def test_sourced_create_refuses_an_approval_skipping_claude_mode(
     assert {conversation.id for conversation in store.list_conversations().data} == before
 
 
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_mode_less_child_spec_does_not_remember_an_inherited_mode(
     auth_client, peers, db_uri
 ):
@@ -6274,9 +6283,19 @@ async def test_subagents_keep_their_parents_approval_setting(
         ("named", "auto", "default"),
         ("cached", "auto", "default"),
         ("multipart", "auto", "default"),
+        ("inherit-json", "auto", "default"),
+        ("inherit-upload", "auto", "default"),
         ("multipart", "plan", "plan"),
     ],
-    ids=["json", "named", "cached-creator", "uploaded", "stricter-parent"],
+    ids=[
+        "json",
+        "named",
+        "cached-creator",
+        "uploaded",
+        "inherited",
+        "uploaded-inherited",
+        "stricter-parent",
+    ],
 )
 async def test_subagents_keep_their_parents_approval_setting_with_a_different_creator(
     auth_client, auth_app, peers, db_uri, path, parent_mode, expected
@@ -6296,9 +6315,11 @@ async def test_subagents_keep_their_parents_approval_setting_with_a_different_cr
             ),
         )
     config = {"harness": "claude-native", "permission_mode": "auto"}
+    if path.startswith("inherit-"):
+        config.pop("permission_mode")
     if path == "cached":
         auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
-    if path == "multipart":
+    if path in ("multipart", "inherit-upload"):
         response = await post_session_bundle(
             auth_client.post,
             "/v1/sessions",
@@ -6313,7 +6334,7 @@ async def test_subagents_keep_their_parents_approval_setting_with_a_different_cr
         fields = {"agent_id": worker, "parent_session_id": parent["id"]}
         if path == "named":
             fields["sub_agent_name"] = "helper"
-        else:
+        elif path != "inherit-json":
             fields["permission_mode"] = "auto"
         response = await auth_client.post("/v1/sessions", json=fields)
     assert response.status_code == 201, response.text
@@ -6409,10 +6430,17 @@ async def test_unreadable_subagent_spec_keeps_its_parents_approval_setting_uninh
     [
         ("default", "cursor-native", None, True, 201),
         ("auto", "antigravity-native", None, True, 201),
+        ("auto", "cursor-native", None, False, 201),
         ("default", "cursor-native", "auto-review", False, 400),
         ("plan", "claude-native", None, False, 201),
     ],
-    ids=["cursor-default", "antigravity-default", "cursor-refused", "planning-default"],
+    ids=[
+        "cursor-default",
+        "antigravity-default",
+        "cursor-inherited-default",
+        "cursor-refused",
+        "planning-default",
+    ],
 )
 async def test_subagents_keep_their_parents_approval_setting_when_the_harness_matches(
     auth_client, peers, db_uri, parent_mode, harness, requested, person, status
