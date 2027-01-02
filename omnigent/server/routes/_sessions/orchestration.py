@@ -116,6 +116,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
+    PERMISSION_MODE_CONCEPTS,
     SPEC_PERMISSION_MODE_KEYS,
     automatic_review_launch_args,
     manual_review_launch_args,
@@ -16452,6 +16453,12 @@ def _creator_permission_launch_options(
         live = _session_live_permission_mode(
             creator, harness=creator_harness, allow_agent_lookup=False
         )
+        if (
+            options is not None
+            and live is not None
+            and PERMISSION_MODE_CONCEPTS.get(live[0], {}).get(live[1]) == "read-only"
+        ):
+            return (*options, True)
     args = _inherited_parent_permission_launch_args(
         creator,
         harness,

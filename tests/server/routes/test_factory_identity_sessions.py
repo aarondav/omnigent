@@ -6668,6 +6668,17 @@ async def approval_create(
     host_id = _online_host(client._transport.app, monkeypatch)
     source = _agent_in(db_uri, None if actor == "outside" else project_id, host_id=host_id)
     conversations = SqlAlchemyConversationStore(db_uri)
+    if (
+        actor == "agent"
+        and harness == "codex-native"
+        and settings == "permission_mode: approve-for-me"
+        and not request_options
+    ):
+        conversations.update_conversation(
+            source[ORCHESTRATION_SOURCE_HEADER],
+            harness_override="codex-native",
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+        )
     if actor == "agent-child":
         source = _agent_in(
             db_uri, None, parent_session_id=source[ORCHESTRATION_SOURCE_HEADER], host_id=host_id
