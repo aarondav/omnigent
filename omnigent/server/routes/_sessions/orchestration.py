@@ -16483,6 +16483,79 @@ def _spec_pins_launch_mode(spec: AgentSpec, launch_args: list[str] | None) -> bo
     return owner_mode is not None and owner_mode == spec.executor.config.get("permission_mode")
 
 
+def _child_permission_creator(
+    request: Request,
+    parent: Conversation,
+    created_by: Conversation | None,
+) -> tuple[Conversation | None, bool]:
+    """Reuse a verified caller without searching for an ambiguous source."""
+    from omnigent.server.agent_session_scope import _ORIGIN_SCOPE_KEY, _SOURCE_ROWS_SCOPE_KEY
+
+    if created_by is not None:
+        return created_by, True
+    origin = getattr(request.state, "verified_agent_origin", None) or request.scope.get(
+        _ORIGIN_SCOPE_KEY
+    )
+    if origin is not None:
+        if origin.overflow or len(origin.session_ids) != 1:
+            return None, False
+        source_id = next(iter(origin.session_ids))
+        if source_id == parent.id:
+            return parent, True
+        source = origin.source or request.scope.get(_SOURCE_ROWS_SCOPE_KEY, {}).get(source_id)
+        if source is not None:
+            # Scope projections can omit the live permission labels.
+            return source, False
+    return None, False
+
+
+def _child_permission_launch_args(
+    request: Request | None,
+    parent: Conversation | None,
+    harness: str | None,
+    spec: AgentSpec | None,
+    *,
+    parent_agent: Agent | None = None,
+    created_by: Conversation | None = None,
+    launch_args: list[str] | None = None,
+    permission_mode: str | None = None,
+    allow_agent_lookup: bool = False,
+) -> list[str] | None:
+    """Keep a subagent's parent's approval setting within its creator's bound."""
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    agent_created = request is not None and request_from_agent(request)
+    selected = (
+        launch_args is not None
+        or permission_mode is not None
+        or not _spec_leaves_permission_mode_open(spec)
+    )
+    args = _inherited_parent_permission_launch_args(
+        parent,
+        harness,
+        spec,
+        parent_agent=parent_agent,
+        launch_args=launch_args,
+        permission_mode=permission_mode,
+        agent_created=agent_created,
+        allow_agent_lookup=allow_agent_lookup,
+    )
+    if not agent_created or parent is None or request is None:
+        return args
+    creator, readable = _child_permission_creator(request, parent, created_by)
+    if creator is parent or (not readable and not selected):
+        return args
+    return _inherited_parent_permission_launch_args(
+        creator or parent,
+        harness,
+        spec,
+        launch_args=args,
+        agent_created=True,
+        allow_agent_lookup=False,
+        mode_resolved=not readable,
+    )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -17377,14 +17450,15 @@ async def _create_session_from_existing_agent(
     # Subagents keep their parent's approval setting before headless defaults.
     if inherits_modes and _parent_for_routing is not None and automation_launch_options is None:
         validated_launch_args = await asyncio.to_thread(
-            _inherited_parent_permission_launch_args,
+            _child_permission_launch_args,
+            request,
             _parent_for_routing,
             selected_harness,
             mode_spec,
+            created_by=created_by,
             parent_agent=agent if _parent_for_routing.agent_id == agent.id else None,
             launch_args=validated_launch_args,
             permission_mode=body.permission_mode,
-            agent_created=request_from_agent(request),
             allow_agent_lookup=(
                 needs_launch_args_from_spec
                 and _spec_leaves_permission_mode_open(own_spec, null_is_open=False)
@@ -18383,7 +18457,6 @@ def _create_session_from_bundle(
             validate_policy_params=True,
         )
     assert spec.name is not None
-    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
     requested_launch_args = metadata.terminal_launch_args
 
@@ -18443,18 +18516,18 @@ def _create_session_from_bundle(
         metadata = metadata.model_copy(update={"terminal_launch_args": factory_args or role_args})
     elif metadata.parent_session_id is not None:
         try:
-            terminal_launch_args = None
-            if terminal_launch_args is None and not _spec_leaves_permission_mode_open(spec):
-                terminal_launch_args = _derive_terminal_launch_args_from_spec(
-                    spec, headless_defaults=False
-                )
-            terminal_launch_args = _inherited_parent_permission_launch_args(
+            terminal_launch_args = (
+                _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                if not _spec_leaves_permission_mode_open(spec)
+                else None
+            )
+            terminal_launch_args = _child_permission_launch_args(
+                request,
                 parent,
                 _spec_harness(spec),
                 spec,
                 parent_agent=parent_agent,
                 launch_args=terminal_launch_args,
-                agent_created=request is not None and request_from_agent(request),
                 allow_agent_lookup=False,
             )
             if terminal_launch_args is None:

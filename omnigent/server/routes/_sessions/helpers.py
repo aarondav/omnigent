@@ -29,7 +29,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
 from pathlib import PurePath
@@ -12648,6 +12648,27 @@ def _spec_leaves_permission_mode_open(
     )
 
 
+_PERMISSION_MODE_CONCEPT_RANKS = {
+    "read-only": 0,
+    "deny": 0,
+    "manual": 1,
+    "edit-automatic": 2,
+    "automatic": 2,
+}
+_INCOMPARABLE_PERMISSION_MODE_CONCEPTS = frozenset({"edit-automatic", "automatic"})
+
+
+def _manual_review_launch_args_or_raise(harness: str) -> list[str]:
+    """Keep a subagent's parent's approval setting explicit."""
+    args = manual_review_launch_args(harness)
+    if args is None:
+        raise OmnigentError(
+            "This harness cannot keep its parent's approval setting",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return args
+
+
 def _inherited_parent_permission_launch_args(
     parent: Conversation | None,
     harness: str | None,
@@ -12662,8 +12683,6 @@ def _inherited_parent_permission_launch_args(
     mode_resolved: bool = False,
 ) -> list[str] | None:
     """Keep a subagent's parent's approval setting, bounding agent-selected choices."""
-    from dataclasses import replace
-
     from omnigent.server.scheduled.harness_settings import session_permission_mode
 
     if parent is None or harness is None or harness not in PERMISSION_MODE_CONCEPTS:
@@ -12674,6 +12693,17 @@ def _inherited_parent_permission_launch_args(
         return launch_args
     if not inherits and not agent_created:
         return launch_args
+    selected = None
+    selected_concept = None
+    if not inherits:
+        selected = (
+            permission_mode
+            or session_permission_mode(
+                replace(parent, labels={}, terminal_launch_args=launch_args), harness
+            )
+            or "default"
+        )
+        selected_concept = PERMISSION_MODE_CONCEPTS[harness].get(selected)
     live = (
         live_mode
         if mode_resolved
@@ -12681,10 +12711,22 @@ def _inherited_parent_permission_launch_args(
             parent, agent=parent_agent, allow_agent_lookup=allow_agent_lookup
         )
     )
-    if live is None:
+    concept = PERMISSION_MODE_CONCEPTS.get(live[0], {}).get(live[1]) if live else None
+    if (
+        live is None
+        or concept is None
+        or (concept == "deny" and live[1] in APPROVAL_SKIPPING_PERMISSION_MODES)
+    ):
+        if (
+            selected_concept is not None
+            and _PERMISSION_MODE_CONCEPT_RANKS.get(selected_concept, 0)
+            > _PERMISSION_MODE_CONCEPT_RANKS["manual"]
+        ):
+            return _manual_review_launch_args_or_raise(harness)
         return launch_args
-    concept = PERMISSION_MODE_CONCEPTS.get(live[0], {}).get(live[1])
-    if concept is None or live[1] in APPROVAL_SKIPPING_PERMISSION_MODES:
+    if live[1] in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return launch_args
+    if inherits and concept == "read-only":
         return launch_args
     mode = inherited_permission_mode(live[0], live[1], harness)
     if mode is None and live[0] == harness:
@@ -12696,36 +12738,41 @@ def _inherited_parent_permission_launch_args(
             if value == concept and name != "default"
         ]
         mode = matches[0] if len(matches) == 1 else None
+    if inherits:
+        try:
+            if mode is not None:
+                args = created_session_launch_args(harness, mode)
+            elif concept == "manual":
+                args = manual_review_launch_args(harness)
+            else:
+                return launch_args
+        except ValueError:
+            return launch_args
+        return args or launch_args
     if not inherits:
-        selected = (
-            permission_mode
-            or session_permission_mode(
-                replace(parent, labels={}, terminal_launch_args=launch_args), harness
-            )
-            or "default"
-        )
-        selected_concept = PERMISSION_MODE_CONCEPTS[harness].get(selected)
-        ranks = {"read-only": 0, "deny": 0, "manual": 1, "edit-automatic": 2, "automatic": 2}
-        incomparable = {concept, selected_concept} == {"edit-automatic", "automatic"}
+        incomparable = {concept, selected_concept} == _INCOMPARABLE_PERMISSION_MODE_CONCEPTS
         if (
             selected_concept is not None
-            and selected_concept in ranks
-            and concept in ranks
-            and ranks[selected_concept] <= ranks[concept]
+            and selected_concept in _PERMISSION_MODE_CONCEPT_RANKS
+            and concept in _PERMISSION_MODE_CONCEPT_RANKS
+            and _PERMISSION_MODE_CONCEPT_RANKS[selected_concept]
+            <= _PERMISSION_MODE_CONCEPT_RANKS[concept]
             and not incomparable
         ):
             if selected != "default":
                 return launch_args
-            mode = "default"
+            return manual_review_launch_args(harness) or launch_args
     if mode == "default" or mode is None:
-        manual_args = manual_review_launch_args(harness)
-        if manual_args is None or concept in {"read-only", "deny"}:
+        if concept in {"read-only", "deny"}:
             raise OmnigentError(
                 "This harness cannot keep its parent's approval setting",
                 code=ErrorCode.INVALID_INPUT,
             )
-        return manual_args
-    return created_session_launch_args(harness, mode)
+        return _manual_review_launch_args_or_raise(harness)
+    try:
+        return created_session_launch_args(harness, mode)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
 
 def _native_subagent_wrapper_labels_from_spec(sub_spec: AgentSpec) -> dict[str, str]:

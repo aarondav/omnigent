@@ -7468,9 +7468,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     child = store.get_conversation(created.json()["session_id" if path == "bundle" else "id"])
     assert child is not None
     # Ordinary subagents keep their parent's approval setting before role defaults.
-    if mode in ("plan", "read-only"):
-        assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["plan"]
-    elif mode == "default":
+    if mode == "default":
         assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["default"]
     elif mode == "claude-auto":
         assert (
@@ -7637,10 +7635,10 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
         ("approve-for-me", "approve-for-me"),
         ("named-approve-for-me", "approve-for-me"),
         ("custom-codex-to-claude", "auto"),
-        ("plan", "read-only"),
+        ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
-        ("owner-off", "read-only"),
-        ("project-off", "read-only"),
+        ("owner-off", None),
+        ("project-off", None),
         ("collaborator", "approve-for-me"),
         ("direct-grant", "approve-for-me"),
         ("direct-grant-owner-off", None),

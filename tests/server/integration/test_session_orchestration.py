@@ -1916,6 +1916,7 @@ async def test_requested_permission_mode_wins_over_the_automation_mode(
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     source, _target, _captured = peers
+    _set_native_parent(db_uri, source["id"], _CODEX_FULL_ACCESS_PARENT)
     worker_agent_id = await _upload_native_worker(auth_client)
     schedules = SqlAlchemyScheduledTaskStore(db_uri)
     task = schedules.create(
@@ -2839,6 +2840,7 @@ async def test_json_create_rejects_unsupported_genie_permission_mode(auth_client
         ),
     ],
 )
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_created_session_launches_in_the_requested_permission_mode(
     auth_client,
     auth_app,
@@ -2853,6 +2855,7 @@ async def test_created_session_launches_in_the_requested_permission_mode(
     from omnigent.server.routes.sessions import routes_core
 
     source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CODEX_FULL_ACCESS_PARENT)
     worker_agent_id = await _upload_native_worker(auth_client, **spec_config)
 
     async def launch(**kwargs):
@@ -2876,6 +2879,7 @@ async def test_created_session_launches_in_the_requested_permission_mode(
 
 
 @pytest.mark.parametrize("placement", ["managed", "child"])
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_a_session_an_agent_starts_in_auto_still_asks_before_scheduling(
     auth_client, peers, db_uri, monkeypatch, placement
 ):
@@ -2891,6 +2895,7 @@ async def test_a_session_an_agent_starts_in_auto_still_asks_before_scheduling(
     from tests.server.integration.test_sessions_policy_evaluate import _drain_elicitation_id
 
     source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CLAUDE_AUTO_PARENT)
     worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
 
     async def launch(**kwargs):
@@ -3084,6 +3089,9 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     from omnigent.server.routes.sessions import routes_core
 
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, creator_mode)
+    SqlAlchemyConversationStore(db_uri).update_conversation(
+        creator["session_id"], harness_override="codex-native"
+    )
     agent_id = creator["agent_id"]
     if worker_config is not None:
         agent_id = await _upload_native_worker(creator_client, **worker_config)
@@ -3434,11 +3442,9 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
         mode = "default"
     if harness == "pi-native":
         mode = "ask"
-    if state == "read-only":
-        mode = "plan"
     assert worker.terminal_launch_args == (
         None
-        if state in ("project-off", "cross-harness")
+        if state in ("project-off", "read-only", "cross-harness")
         else PERMISSION_LAUNCH_ARGS[harness][mode]
     )
     lead_reads = [
@@ -3773,6 +3779,11 @@ _CODEX_APPROVE_PARENT = (
     {"omnigent.codex_native.approval_mode": "approve-for-me"},
     ["-c", 'approvals_reviewer="auto_review"'],
 )
+_CODEX_FULL_ACCESS_PARENT = (
+    "codex-native",
+    {"omnigent.codex_native.approval_mode": "full-access"},
+    PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+)
 
 
 def _set_native_parent(db_uri, session_id, parent) -> None:
@@ -3854,11 +3865,13 @@ async def test_sub_agent_starts_in_its_parents_permission_mode(
 
 
 @pytest.mark.parametrize("sub_agent_mode", ["auto", "bypassPermissions"])
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_named_sub_agent_remembers_the_mode_its_spec_pins(
     auth_client, peers, db_uri, sub_agent_mode
 ):
     """A sub-agent spec that pins a Claude mode is owner provenance, so the mode is remembered."""
     source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CODEX_FULL_ACCESS_PARENT)
     worker_agent_id = await _upload_native_worker(
         auth_client,
         sub_agents=[
@@ -6003,6 +6016,7 @@ _CLAUDE_LAUNCH_MEMORY_LABEL = "omnigent.claude_native.launch_permission_mode"
 
 
 @pytest.mark.parametrize("placement", ["managed", "child"])
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_sourced_create_keeps_its_requested_claude_mode_on_relaunch(
     auth_client, peers, db_uri, monkeypatch, placement
 ):
@@ -6015,6 +6029,7 @@ async def test_sourced_create_keeps_its_requested_claude_mode_on_relaunch(
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CLAUDE_AUTO_PARENT)
     worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
     result = json.loads(
         await execute_tool(
@@ -6035,9 +6050,11 @@ async def test_sourced_create_keeps_its_requested_claude_mode_on_relaunch(
     ) == ["--permission-mode", "auto"]
 
 
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_unnamed_child_keeps_its_requested_claude_mode(auth_client, peers, db_uri):
     """An unnamed child that asks for a guarded mode remembers it, as a top-level create does."""
     source, _, _ = peers
+    _set_native_parent(db_uri, source["id"], _CLAUDE_AUTO_PARENT)
     worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
     response = await auth_client.post(
         "/v1/sessions",
@@ -6102,6 +6119,7 @@ async def test_mode_less_child_spec_does_not_remember_an_inherited_mode(
     ) == ["--permission-mode", "auto"]
 
 
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers, db_uri):
     """A child whose own spec declares the guarded mode keeps it across relaunches."""
     source, _, _ = peers
@@ -6151,6 +6169,8 @@ async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers
             "ask-for-approval",
         ),
         ("json", "default", "codex-native", {}, "approve-for-me", False, "ask-for-approval"),
+        ("json", "unrecognized", "claude-native", {}, "auto", False, "default"),
+        ("json", "dontAsk", "claude-native", {}, "auto", False, "default"),
         ("json", "default", "claude-native", {"permission_mode": "auto"}, None, False, "default"),
         ("json", "acceptEdits", "claude-native", {}, "auto", False, "acceptEdits"),
         ("json", "auto", "claude-native", {"permission_mode": "acceptEdits"}, None, False, "auto"),
@@ -6176,6 +6196,8 @@ async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers
         "false-spec",
         "non-null-string-spec",
         "manual-clamp",
+        "unclear-parent",
+        "denying-parent",
         "spec-clamp",
         "edit-parent",
         "automatic-parent",
@@ -6185,6 +6207,7 @@ async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers
         "skip-request",
     ],
 )
+@pytest.mark.parametrize("orchestration_environment", ["factory"], indirect=True)
 async def test_subagents_keep_their_parents_approval_setting(
     auth_client,
     peers,
@@ -6241,6 +6264,64 @@ async def test_subagents_keep_their_parents_approval_setting(
         payload.get("id") or payload["session_id"]
     )
     assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness][expected]
+
+
+# Subagents keep their parent's approval setting when a different creator names it.
+@pytest.mark.parametrize(
+    ("path", "parent_mode", "expected"),
+    [
+        ("json", "auto", "default"),
+        ("named", "auto", "default"),
+        ("cached", "auto", "default"),
+        ("multipart", "auto", "default"),
+        ("multipart", "plan", "plan"),
+    ],
+    ids=["json", "named", "cached-creator", "uploaded", "stricter-parent"],
+)
+async def test_subagents_keep_their_parents_approval_setting_with_a_different_creator(
+    auth_client, auth_app, peers, db_uri, path, parent_mode, expected
+):
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    creator, parent, _ = peers
+    for session, mode in ((creator, "default"), (parent, parent_mode)):
+        _set_native_parent(
+            db_uri,
+            session["id"],
+            (
+                "claude-native",
+                {"omnigent.claude_native.permission_mode": mode},
+                ["--permission-mode", mode],
+            ),
+        )
+    config = {"harness": "claude-native", "permission_mode": "auto"}
+    if path == "cached":
+        auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+    if path == "multipart":
+        response = await post_session_bundle(
+            auth_client.post,
+            "/v1/sessions",
+            build_agent_bundle("approval-child", executor={"config": config}),
+            metadata={"parent_session_id": parent["id"]},
+        )
+    else:
+        sub_agents = (
+            [{"name": "helper", "executor": {"config": config}}] if path == "named" else None
+        )
+        worker = await _upload_native_worker(auth_client, sub_agents=sub_agents, **config)
+        fields = {"agent_id": worker, "parent_session_id": parent["id"]}
+        if path == "named":
+            fields["sub_agent_name"] = "helper"
+        else:
+            fields["permission_mode"] = "auto"
+        response = await auth_client.post("/v1/sessions", json=fields)
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(
+        payload.get("id") or payload["session_id"]
+    )
+    assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][expected]
 
 
 # Independent subagents keep their parent's approval setting in either harness vocabulary.
@@ -6319,4 +6400,66 @@ async def test_unreadable_subagent_spec_keeps_its_parents_approval_setting_uninh
     response = await creator_client.post("/v1/sessions", json=fields)
     assert response.status_code == 201, response.text
     child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args is None
+
+
+# Subagents keep their parent's approval setting only when the harness can express it.
+@pytest.mark.parametrize(
+    ("parent_mode", "harness", "requested", "person", "status"),
+    [
+        ("default", "cursor-native", None, True, 201),
+        ("auto", "antigravity-native", None, True, 201),
+        ("default", "cursor-native", "auto-review", False, 400),
+        ("plan", "claude-native", None, False, 201),
+    ],
+    ids=["cursor-default", "antigravity-default", "cursor-refused", "planning-default"],
+)
+async def test_subagents_keep_their_parents_approval_setting_when_the_harness_matches(
+    auth_client, peers, db_uri, parent_mode, harness, requested, person, status
+):
+    source, _, _ = peers
+    _set_native_parent(
+        db_uri,
+        source["id"],
+        (
+            "claude-native",
+            {"omnigent.claude_native.permission_mode": parent_mode},
+            ["--permission-mode", parent_mode],
+        ),
+    )
+    if person:
+        auth_client.headers.pop(RUNNER_TUNNEL_TOKEN_HEADER)
+    worker = await _upload_native_worker(auth_client, harness=harness)
+    fields = {"agent_id": worker, "parent_session_id": source["id"]}
+    if requested is not None:
+        fields["permission_mode"] = requested
+    response = await auth_client.post("/v1/sessions", json=fields)
+    assert response.status_code == status, response.text
+    if status == 400:
+        assert response.json()["error"]["code"] == "invalid_input"
+    else:
+        child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+        assert child.terminal_launch_args is None
+
+
+# Guard: an unconfirmed report cannot supply a subagent's parent's approval setting.
+async def test_subagent_defaults_when_its_parents_approval_setting_is_unconfirmed(
+    creator_client, auth_app, db_uri, monkeypatch
+):
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(
+        creator["session_id"], terminal_launch_args=["--profile", "restricted"]
+    )
+    worker = await _upload_native_worker(creator_client)
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": worker, "placement": "same_host"}),
+            server_client=creator_client,
+            conversation_id=creator["session_id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    child = store.get_conversation(result["conversation_id"])
     assert child.terminal_launch_args is None

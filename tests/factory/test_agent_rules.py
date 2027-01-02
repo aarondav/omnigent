@@ -223,7 +223,7 @@ def test_role_coordination_checks_bounded_creation_provenance(
     assert len(reads) == len(set(reads)) <= runtime_module._ROLE_LINEAGE_MAX
 
 
-# Subagents keep their parent's approval setting without changing existing role choices.
+# Guard: subagents keep their parent's approval setting without changing role choices.
 @pytest.mark.parametrize("harness", ["claude-native", "acp"])
 @pytest.mark.parametrize("declares_null", [False, True], ids=["absent", "null"])
 def test_subagents_keep_their_parents_approval_setting_without_changing_role_choices(
